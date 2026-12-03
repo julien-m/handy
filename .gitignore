@@ -71,3 +71,6 @@ __pycache__/
 .penflow-run/
 .mockup-validation/
 # <<< Penflow managed temporary artifacts v1 <<<
+
+# Locally generated project conventions
+/.conventions/
