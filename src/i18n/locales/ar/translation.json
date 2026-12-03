@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "إعادة ضبط الإملاء",
     "transcribing": "جاري التفريغ...",
     "processing": "جاري المعالجة...",
     "loadingModel": "جارٍ تحميل النموذج...",

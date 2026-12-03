@@ -1,0 +1,33 @@
+rules:
+  - id: kotlin.no_unchecked_cast
+    title: No unchecked cast in Kotlin
+    language: kotlin
+    domain: code
+    decision_kind: executable
+    decidability: ast
+    precision: high
+    severity: error
+    enforcement: mode
+    source_path: ai-ressources/code-conventions/swift-kotlin.md
+    source_anchor: "#type-system"
+    source_hash: sha256:70f9c733a9bb00f2b0166c61003ddd0660ba36d76509e9d2b231e3464b2f5b8e
+    backend: ast-grep
+    detector: kotlin.no_unchecked_cast
+    patterns:
+      - kind: sg_yaml
+        value: |
+          id: kotlin.no_unchecked_cast
+          language: Kotlin
+          rule:
+            pattern: $EXPR as $TYPE
+    fixtures:
+      pass: .specs/conventions/ast-fixtures/conventions_ast/kotlin/no_unchecked_cast/pass.kt
+      fail: .specs/conventions/ast-fixtures/conventions_ast/kotlin/no_unchecked_cast/fail.kt
+    deterministic_test_evidence:
+      - test: tests/test_conventions_ast_multilang.py
+        pass_fixture: .specs/conventions/ast-fixtures/conventions_ast/kotlin/no_unchecked_cast/pass.kt
+        fail_fixture: .specs/conventions/ast-fixtures/conventions_ast/kotlin/no_unchecked_cast/fail.kt
+    justification:
+      required: true
+      accepted_window: adjacent_comment_block
+      rule_id_required: true

@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "Dikteyi baştan başlat",
     "transcribing": "Transkribe ediliyor...",
     "processing": "İşleniyor...",
     "loadingModel": "Model yükleniyor...",

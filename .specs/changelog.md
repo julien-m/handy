@@ -5,6 +5,8 @@
 
 ---
 
+## 2026-12-03 — [Feature 025] Reset the live transcript and its captured audio from the listening overlay while keeping the recording active. Read the [implementation and checks](features/025-reset-live-dictation/implementation.md).
+
 ## 2026-11-25 — [Bugfix 024] ChatGPT dictation can start without a local model. General settings show its language hint and hide local translation controls.
 
 ## 2026-11-23 — [Bugfix 011] The text returns to the input where the dictation started even when the destination (Codex, Chromium) moves the focus a moment after Handy gives it back: the focused element is read back for up to 200 ms before the guard decides.

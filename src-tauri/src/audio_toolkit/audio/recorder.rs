@@ -28,6 +28,7 @@ enum Cmd {
     /// Begin capturing. Carries the send timestamp so the consumer can log how
     /// long the command sat in the channel, plus a one-shot first-sample acknowledgement.
     Start(VadPolicy, Instant, mpsc::Sender<()>),
+    Reset(Box<dyn FnOnce() + Send>),
     Stop(mpsc::Sender<Vec<f32>>),
     Shutdown,
 }
@@ -119,6 +120,8 @@ pub struct AudioRecorder {
     loss_cb: Option<LossCallback>,
     /// Recording samples processed so far, readable even if the consumer thread died.
     salvage: Arc<Mutex<Vec<f32>>>,
+    /// A capture failure must never salvage audio preceding an unprocessed reset.
+    pending_resets: Arc<AtomicU64>,
 }
 
 impl AudioRecorder {
@@ -136,6 +139,7 @@ impl AudioRecorder {
             open_ledger: OpenLedger::new(MAX_STALLED_OPENS),
             loss_cb: None,
             salvage: Arc::new(Mutex::new(Vec::new())),
+            pending_resets: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -259,8 +263,22 @@ impl AudioRecorder {
             .as_ref()
             .ok_or_else(|| Error::other("Recorder is not open"))?;
         let (ready_tx, ready_rx) = mpsc::channel();
+        self.pending_resets.store(0, Ordering::Release);
         tx.send(Cmd::Start(vad_policy, Instant::now(), ready_tx))?;
         Ok(ready_rx)
+    }
+
+    /// Queue a cutoff on the capture thread while keeping the microphone open.
+    pub(crate) fn reset_recording(&self, on_cutoff: impl FnOnce() + Send + 'static) -> bool {
+        self.pending_resets.fetch_add(1, Ordering::AcqRel);
+        let pending_resets = Arc::clone(&self.pending_resets);
+        let complete_reset = move || {
+            pending_resets.fetch_sub(1, Ordering::AcqRel);
+            on_cutoff();
+        };
+        self.cmd_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(Cmd::Reset(Box::new(complete_reset))).is_ok())
     }
 
     // @spec FR-004: A lost input keeps its captured prefix — .specs/features/001-microphone-priority/spec.md#fr-004
@@ -281,6 +299,9 @@ impl AudioRecorder {
     /// Samples of the current recording kept by a consumer that ended without answering Stop.
     fn salvage_prefix(&self) -> Vec<f32> {
         let samples = std::mem::take(&mut *lock_samples(&self.salvage));
+        if self.pending_resets.load(Ordering::Acquire) != 0 {
+            return Vec::new();
+        }
         log::warn!(
             "Microphone consumer ended during stop; recovered {} processed samples",
             samples.len()
@@ -713,13 +734,17 @@ impl CaptureProcessor {
         self.total_dropped_samples = 0;
         self.overrun_warning_logged = false;
         self.vad_policy = policy;
+        self.clear_recording_audio();
+    }
+
+    fn clear_recording_audio(&mut self) {
         lock_samples(&self.processed_samples).clear();
         self.visualizer.reset();
         self.frame_resampler.reset();
-        if policy != VadPolicy::Disabled {
+        if self.vad_policy != VadPolicy::Disabled {
             if let Some(cfg) = &self.vad {
                 let mut detector = cfg.detector.lock().unwrap();
-                detector.set_hangover_frames(cfg.hangover_for(policy));
+                detector.set_hangover_frames(cfg.hangover_for(self.vad_policy));
                 detector.reset();
             }
         }
@@ -840,6 +865,32 @@ impl CaptureProcessor {
     }
 }
 
+/// Request a pause that forwards one boundary block. Keep draining during
+/// the wait so a full ring cannot lose the end of the current capture.
+fn pause_capture(
+    processor: &mut CaptureProcessor,
+    consumer: &mut Consumer<f32>,
+    transport: &CaptureTransportState,
+    stream_error: &AtomicBool,
+) -> bool {
+    transport.pause_acknowledged.store(false, Ordering::Relaxed);
+    transport.pause_requested.store(true, Ordering::Release);
+    let started = Instant::now();
+    while !transport.pause_acknowledged.load(Ordering::Acquire)
+        && !stream_error.load(Ordering::Acquire)
+        && started.elapsed() < PAUSE_ACK_TIMEOUT
+    {
+        if processor.drain(consumer, ChunkDisposition::Capture) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    transport.pause_acknowledged.load(Ordering::Acquire)
+}
+
+fn resume_capture(transport: &CaptureTransportState) {
+    transport.pause_requested.store(false, Ordering::Release);
+}
+
 fn run_consumer(
     mut processor: CaptureProcessor,
     mut sample_consumer: Consumer<f32>,
@@ -886,30 +937,43 @@ fn run_consumer(
                         processor.begin_recording(policy, ready_tx);
                         recording = true;
                     }
+                    Cmd::Reset(on_cutoff) => {
+                        if recording {
+                            // Wait for the producer to publish its in-flight block.
+                            // The old decoder can consume it until the cutoff commits.
+                            let paused = pause_capture(
+                                &mut processor,
+                                &mut sample_consumer,
+                                &transport,
+                                &stream_error,
+                            );
+                            processor.clear_recording_audio();
+                            if !paused {
+                                // Without a boundary there is no safe audio to recover.
+                                // End through the normal lost-input path with no prefix.
+                                log::warn!("Microphone boundary lost while resetting dictation");
+                                stream_error.store(true, Ordering::Release);
+                                on_cutoff();
+                                processor.report_stream_loss();
+                                return;
+                            }
+                            drain_available_samples(&mut sample_consumer, usize::MAX, |_| {});
+                            resume_capture(&transport);
+                            on_cutoff();
+                        }
+                    }
                     Cmd::Stop(reply_tx) => {
                         processor
                             .observe_overrun(transport.overrun_samples.swap(0, Ordering::AcqRel));
                         recording = false;
                         processor.cancel_ready_signal();
 
-                        // Request a pause that forwards one boundary block, then drain
-                        // all audio committed before the acknowledgement.
-                        transport.pause_acknowledged.store(false, Ordering::Relaxed);
-                        transport.pause_requested.store(true, Ordering::Release);
-                        let pause_started = Instant::now();
-                        // A lost stream sends no more callbacks: do not wait for its pause.
-                        while !transport.pause_acknowledged.load(Ordering::Acquire)
-                            && !stream_error.load(Ordering::Acquire)
-                            && pause_started.elapsed() < PAUSE_ACK_TIMEOUT
-                        {
-                            let drained =
-                                processor.drain(&mut sample_consumer, ChunkDisposition::Capture);
-                            if drained == 0 {
-                                std::thread::sleep(Duration::from_millis(1));
-                            }
-                        }
-
-                        let pause_timed_out = !transport.pause_acknowledged.load(Ordering::Acquire);
+                        let pause_timed_out = !pause_capture(
+                            &mut processor,
+                            &mut sample_consumer,
+                            &transport,
+                            &stream_error,
+                        );
                         if pause_timed_out {
                             log::warn!("Timed out waiting for the microphone callback to pause");
                             // Preserve the existing recovery model: finish this
@@ -929,8 +993,7 @@ fn run_consumer(
                         if !pause_timed_out {
                             // Resume before stop() returns so an immediate recording
                             // cannot lose its first callback to this pause request.
-                            transport.pause_acknowledged.store(false, Ordering::Relaxed);
-                            transport.pause_requested.store(false, Ordering::Release);
+                            resume_capture(&transport);
                         }
                         let _ = reply_tx.send(samples);
 
@@ -980,5 +1043,8 @@ mod loss_tests;
 #[cfg(test)]
 #[path = "recorder/opening_tests.rs"]
 mod opening_tests;
+#[cfg(test)]
+#[path = "recorder/reset_tests.rs"]
+mod reset_tests;
 #[cfg(test)]
 mod tests;

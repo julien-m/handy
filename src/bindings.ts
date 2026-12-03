@@ -906,6 +906,12 @@ async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
 /**
+ * Request a fresh transcript while the coordinator keeps the recording active.
+ */
+async resetLiveDictation(captureGeneration: number) : Promise<void> {
+    await TAURI_INVOKE("reset_live_dictation", { captureGeneration });
+},
+/**
  * Current session snapshot, if a dictation has started.
  */
 async destinationSnapshot() : Promise<DestinationSnapshot | null> {

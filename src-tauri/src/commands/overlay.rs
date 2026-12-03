@@ -1,7 +1,18 @@
 //! Recording indicator surface commands (005, 006, 007): the indicator reports the extent its
 //! prompt pill, destination badge, menus and notices need, and holds the window up while a
 //! notice must stay visible. Neither command focuses or activates the overlay window.
-use tauri::AppHandle;
+use crate::transcription_coordinator::TranscriptionCoordinator;
+use tauri::{AppHandle, State};
+
+/// Request a fresh transcript while the coordinator keeps the recording active.
+#[tauri::command]
+#[specta::specta]
+pub fn reset_live_dictation(
+    coordinator: State<'_, TranscriptionCoordinator>,
+    capture_generation: u64,
+) {
+    coordinator.reset_dictation(capture_generation);
+}
 
 #[tauri::command]
 #[specta::specta]

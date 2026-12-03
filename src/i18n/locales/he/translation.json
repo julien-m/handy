@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "התחלת ההכתבה מחדש",
     "transcribing": "מתמלל...",
     "processing": "מעבד...",
     "loadingModel": "טוען מודל...",

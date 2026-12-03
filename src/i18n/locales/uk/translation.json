@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "Почати диктування заново",
     "transcribing": "Обробка...",
     "processing": "Постобробка...",
     "loadingModel": "Завантаження моделі...",

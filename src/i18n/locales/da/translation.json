@@ -1326,6 +1326,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "Start diktering forfra",
     "transcribing": "Transskriberer...",
     "processing": "Behandler...",
     "loadingModel": "Indlæser model...",

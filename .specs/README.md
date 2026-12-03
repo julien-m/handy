@@ -2,7 +2,7 @@
 
 > Specification registry for Handy. All artifacts produced by LiveSpec are indexed here.
 >
-> Last updated: 2026-11-17
+> Last updated: 2026-12-03
 
 ---
 
@@ -58,6 +58,7 @@
 | 022 | Long Dictations Transcribed While Recorded | In Progress | 2026-11-03 | 2026-11-05 | [spec](features/022-transcribe-while-recording/spec.md) |
 | 023 | Settings Survive Another Handy Version | In Progress | 2026-11-07 | 2026-11-07 | [spec](features/023-settings-backups/spec.md) |
 | 024 | Transcription Engine Selector | In Progress | 2026-11-23 | 2026-11-23 | [spec](features/024-transcription-engine/spec.md) |
+| 025 | Reset a Live Dictation | Implemented | 2026-12-03 | 2026-12-03 | [spec](features/025-reset-live-dictation/spec.md) |
 <!-- readme:features:end -->
 
 

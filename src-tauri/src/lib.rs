@@ -860,6 +860,7 @@ macro_rules! handy_commands {
             trigger_update_check,
             show_main_window_command,
             commands::cancel_operation,
+            commands::overlay::reset_live_dictation,
             commands::destination::destination_snapshot,
             commands::destination::destination_support,
             commands::destination::destination_menu,

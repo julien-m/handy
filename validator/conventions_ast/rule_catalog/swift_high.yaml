@@ -1,0 +1,33 @@
+rules:
+  - id: swift.no_try_force
+    title: No force-try in Swift
+    language: swift
+    domain: code
+    decision_kind: executable
+    decidability: ast
+    precision: high
+    severity: error
+    enforcement: mode
+    source_path: ai-ressources/code-conventions/swift-kotlin.md
+    source_anchor: "#error-handling"
+    source_hash: sha256:70f9c733a9bb00f2b0166c61003ddd0660ba36d76509e9d2b231e3464b2f5b8e
+    backend: ast-grep
+    detector: swift.no_try_force
+    patterns:
+      - kind: sg_yaml
+        value: |
+          id: swift.no_try_force
+          language: Swift
+          rule:
+            pattern: try! $EXPR
+    fixtures:
+      pass: .specs/conventions/ast-fixtures/conventions_ast/swift/no_try_force/pass.swift
+      fail: .specs/conventions/ast-fixtures/conventions_ast/swift/no_try_force/fail.swift
+    deterministic_test_evidence:
+      - test: tests/test_conventions_ast_multilang.py
+        pass_fixture: .specs/conventions/ast-fixtures/conventions_ast/swift/no_try_force/pass.swift
+        fail_fixture: .specs/conventions/ast-fixtures/conventions_ast/swift/no_try_force/fail.swift
+    justification:
+      required: true
+      accepted_window: adjacent_comment_block
+      rule_id_required: true

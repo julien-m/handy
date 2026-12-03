@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "Ricomincia la dettatura",
     "transcribing": "Trascrizione...",
     "processing": "Elaborazione...",
     "loadingModel": "Caricamento del modello...",
