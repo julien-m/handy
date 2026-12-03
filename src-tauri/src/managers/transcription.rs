@@ -117,6 +117,7 @@ enum StreamCmd {
     /// usable stream exists (caller should fall back to batch transcription).
     /// `Err(Cancelled)` if the finalize itself was cancelled.
     Finalize(mpsc::Sender<StreamFinalizeReply>),
+    Reset(u64),
     Cancel,
 }
 
@@ -141,6 +142,8 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Preview generation. Changes and emissions are serialized by the sender lock.
+    preview_generation: AtomicU64,
     /// Worker transcribing the pieces of a long dictation while it is recorded
     /// (feature 022), for models that do not stream.
     prefetch: Mutex<Option<prefetch::PrefetchHandle>>,
@@ -153,9 +156,16 @@ impl StreamRouter {
         Self {
             tx: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            preview_generation: AtomicU64::new(0),
             prefetch: Mutex::new(None),
             prefetch_open: AtomicBool::new(false),
         }
+    }
+
+    fn lock_route(&self) -> MutexGuard<'_, Option<mpsc::Sender<StreamCmd>>> {
+        // Preview callbacks can unwind while holding this lock. The route
+        // still contains either a valid sender or no sender.
+        self.tx.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Route frames to `handle` from now on, dropping any previous worker.
@@ -183,25 +193,53 @@ impl StreamRouter {
     /// Open a fresh command channel for a new streaming session, returning the
     /// receiver the worker should drain. Caller must ensure no prior channel is
     /// still open.
-    fn open(&self) -> mpsc::Receiver<StreamCmd> {
+    fn open(&self) -> (mpsc::Receiver<StreamCmd>, u64) {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
-        *self.tx.lock().unwrap() = Some(tx);
+        let mut route = self.lock_route();
+        let generation = self.preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *route = Some(tx);
         self.open.store(true, Ordering::Relaxed);
-        rx
+        (rx, generation)
+    }
+
+    // @spec FR-003: Reset the stream and fence old preview — .specs/features/025-reset-live-dictation/spec.md#fr-003
+    /// Serialize the cutoff with feeds and with any late decoder callback.
+    pub(crate) fn reset(&self, app: &AppHandle) {
+        self.reset_with(|| emit_stream_text(app, "", ""));
+    }
+
+    fn reset_with(&self, clear_preview: impl FnOnce()) {
+        let route = self.lock_route();
+        let generation = self.preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(tx) = route.as_ref() {
+            let _ = tx.send(StreamCmd::Reset(generation));
+        }
+        clear_preview();
+    }
+
+    fn is_current_preview(&self, generation: u64) -> bool {
+        self.preview_generation.load(Ordering::Acquire) == generation
+    }
+
+    fn publish_preview(&self, generation: u64, publish: impl FnOnce()) {
+        let _route = self.lock_route();
+        if self.is_current_preview(generation) {
+            publish();
+        }
     }
 
     /// Take the sender out (closing the channel to new feeds). Returns the
     /// sender so the caller can send the final `Finalize`/`Cancel` command.
     fn take(&self) -> Option<mpsc::Sender<StreamCmd>> {
         self.open.store(false, Ordering::Relaxed);
-        self.tx.lock().unwrap().take()
+        self.lock_route().take()
     }
 
     /// Drop the channel and mark closed without sending a final command (used
     /// when the worker exits without a finalize/cancel handshake).
     fn clear(&self) {
         self.open.store(false, Ordering::Relaxed);
-        *self.tx.lock().unwrap() = None;
+        *self.lock_route() = None;
     }
 
     /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
@@ -220,7 +258,7 @@ impl StreamRouter {
         if !self.open.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+        if let Some(tx) = self.lock_route().as_ref() {
             let _ = tx.send(StreamCmd::Feed(frame.to_vec()));
         }
     }
@@ -906,11 +944,11 @@ impl TranscriptionManager {
             warn!("start_stream lost a race with another stream worker");
             return;
         }
-        let rx = self.router.open();
+        let (rx, generation) = self.router.open();
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, worker_id, engine));
+        thread::spawn(move || manager.run_stream_worker(rx, worker_id, engine, generation));
     }
 
     fn run_stream_worker(
@@ -918,6 +956,7 @@ impl TranscriptionManager {
         rx: mpsc::Receiver<StreamCmd>,
         worker_id: u64,
         engine: TranscriptionEngine,
+        mut generation: u64,
     ) {
         let _worker = StreamWorkerGuard {
             worker_id,
@@ -925,11 +964,36 @@ impl TranscriptionManager {
             stream_active: Arc::clone(&self.stream_active),
         };
 
-        if transcription_engine::is_live(engine) {
-            self.run_live_engine_stream(rx, engine);
-            return;
-        }
+        loop {
+            // Rapid successive resets can retire an intermediate generation
+            // before it ever needs a decoder (or a remote connection).
+            while !self.router.is_current_preview(generation) {
+                match rx.recv() {
+                    Ok(StreamCmd::Reset(next_generation)) => generation = next_generation,
+                    Ok(StreamCmd::Feed(_)) => {}
+                    Ok(StreamCmd::Finalize(reply)) => {
+                        let _ = reply.send(Ok(None));
+                        return;
+                    }
+                    Ok(StreamCmd::Cancel) | Err(_) => return,
+                }
+            }
 
+            let next_generation = if transcription_engine::is_live(engine) {
+                self.run_live_engine_stream(&rx, engine, generation)
+            } else {
+                self.run_local_stream(&rx, generation)
+            };
+            let Some(next_generation) = next_generation else {
+                return;
+            };
+            generation = next_generation;
+            self.stream_active.store(false, Ordering::Release);
+        }
+    }
+
+    /// Drive one decoder until finalization, cancellation, or a fresh generation.
+    fn run_local_stream(&self, rx: &mpsc::Receiver<StreamCmd>, generation: u64) -> Option<u64> {
         // Wait for any in-progress model load to finish (start_stream races the
         // background load kicked off when recording starts).
         {
@@ -952,7 +1016,7 @@ impl TranscriptionManager {
             );
             self.router.clear();
             drain_until_finalize(rx);
-            return;
+            return None;
         };
         let caps = &info.capabilities;
         info!(
@@ -968,7 +1032,7 @@ impl TranscriptionManager {
         if !caps.supports_streaming {
             self.router.clear();
             drain_until_finalize(rx);
-            return;
+            return None;
         }
         let languages = caps.languages.clone();
 
@@ -1002,6 +1066,7 @@ impl TranscriptionManager {
         let on_progress = {
             let perf = Arc::clone(&perf);
             let app_handle = self.app_handle.clone();
+            let router = Arc::clone(&self.router);
             let languages = languages.clone();
             let mut preview_script = PreviewScript::new(settings.chinese_script, &output_language);
             move |progress: StreamProgress| {
@@ -1012,7 +1077,9 @@ impl TranscriptionManager {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative, &languages);
-                    emit_stream_text(&app_handle, &committed, &tentative);
+                    router.publish_preview(generation, || {
+                        emit_stream_text(&app_handle, &committed, &tentative);
+                    });
                 }
                 perf.maybe_log();
             }
@@ -1033,7 +1100,7 @@ impl TranscriptionManager {
                     error!("Failed to begin stream: {}", e);
                     self.forget_model_if_engine_dropped(&model_id, &e.to_string());
                     drain_until_finalize(rx);
-                    return;
+                    return None;
                 }
             };
 
@@ -1046,7 +1113,7 @@ impl TranscriptionManager {
 
         while let Ok(cmd) = rx.recv() {
             match cmd {
-                StreamCmd::Feed(pcm) => {
+                StreamCmd::Feed(pcm) if self.router.is_current_preview(generation) => {
                     self.touch_activity();
                     lock_perf(&perf).record_feed(pcm.len());
                     stream.feed(pcm);
@@ -1098,15 +1165,18 @@ impl TranscriptionManager {
                     };
                     lock_perf(&perf).log_finalized(chars);
                     let _ = reply.send(result);
-                    return;
+                    return None;
                 }
+                StreamCmd::Reset(next_generation) => return Some(next_generation),
+                StreamCmd::Feed(_) => {}
                 // Dropping the stream handle resets the worker's stream.
-                StreamCmd::Cancel => return,
+                StreamCmd::Cancel => return None,
             }
         }
         // The channel closed without finalize/cancel; dropping the stream
         // handle resets the worker's stream. `_worker` drops after, clearing
         // this worker's flags.
+        None
     }
 
     // @spec FR-003: Live remote engine stream, FR-005: Local fallback — .specs/features/024-transcription-engine/spec.md#fr-003
@@ -1114,7 +1184,12 @@ impl TranscriptionManager {
     /// session as they arrive and live text to the overlay in between. Any
     /// failure drops the session, so finalize reports `None` and the caller
     /// transcribes the same recording with the local model.
-    fn run_live_engine_stream(&self, rx: mpsc::Receiver<StreamCmd>, engine: TranscriptionEngine) {
+    fn run_live_engine_stream(
+        &self,
+        rx: &mpsc::Receiver<StreamCmd>,
+        engine: TranscriptionEngine,
+        generation: u64,
+    ) -> Option<u64> {
         let settings = get_settings(&self.app_handle);
         let language = live_engine_language(&settings.selected_language);
         let mut session = match transcription_engine::open_live_session(engine, language.as_deref())
@@ -1136,7 +1211,7 @@ impl TranscriptionManager {
             let first = match rx.recv_timeout(LIVE_ENGINE_POLL_INTERVAL) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             };
             // Drain every queued command before reading the network, so audio
             // never piles up behind event polling.
@@ -1145,7 +1220,7 @@ impl TranscriptionManager {
                 .chain(std::iter::from_fn(|| rx.try_recv().ok()))
             {
                 match cmd {
-                    StreamCmd::Feed(pcm) => {
+                    StreamCmd::Feed(pcm) if self.router.is_current_preview(generation) => {
                         self.touch_activity();
                         if let Some(Err(e)) = session.as_mut().map(|s| s.send_audio(&pcm)) {
                             self.drop_live_session(&mut session, &e);
@@ -1155,15 +1230,17 @@ impl TranscriptionManager {
                         let finalized =
                             finish_live_session(session.take(), &settings, language.as_deref());
                         let _ = reply.send(Ok(finalized));
-                        return;
+                        return None;
                     }
-                    StreamCmd::Cancel => return,
+                    StreamCmd::Reset(next_generation) => return Some(next_generation),
+                    StreamCmd::Feed(_) => {}
+                    StreamCmd::Cancel => return None,
                 }
             }
             match session.as_mut().map(|s| s.poll()) {
-                Some(Ok(Some(live))) => {
-                    emit_stream_text(&self.app_handle, &live.committed, &live.tentative)
-                }
+                Some(Ok(Some(live))) => self.router.publish_preview(generation, || {
+                    emit_stream_text(&self.app_handle, &live.committed, &live.tentative);
+                }),
                 Some(Err(e)) => self.drop_live_session(&mut session, &e),
                 Some(Ok(None)) | None => {}
             }
@@ -1371,9 +1448,15 @@ impl TranscriptionManager {
         // Check if model is loaded, if not try to load it
         {
             // If the model is loading, wait for it to complete.
-            let mut is_loading = self.is_loading.lock().unwrap();
+            let mut is_loading = self
+                .is_loading
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Model loading state is poisoned"))?;
             while *is_loading {
-                is_loading = self.loading_condvar.wait(is_loading).unwrap();
+                is_loading = self
+                    .loading_condvar
+                    .wait(is_loading)
+                    .map_err(|_| anyhow::anyhow!("Model loading state is poisoned"))?;
             }
 
             if !self.is_model_loaded() {
@@ -2317,10 +2400,10 @@ fn finish_live_session(
 /// finalizes or cancels. Used when streaming can't actually run (model not
 /// loaded / not streaming-capable) so the finalize handshake still completes
 /// and the caller falls back to batch transcription.
-fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
+fn drain_until_finalize(rx: &mpsc::Receiver<StreamCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            StreamCmd::Feed(_) => {}
+            StreamCmd::Feed(_) | StreamCmd::Reset(_) => {}
             StreamCmd::Finalize(reply) => {
                 let _ = reply.send(Ok(None));
                 break;
@@ -2565,6 +2648,52 @@ impl Drop for TranscriptionManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reset_live_dictation_orders_fresh_audio_and_suppresses_retired_preview() -> Result<()> {
+        let router = StreamRouter::new();
+        let (rx, original_generation) = router.open();
+        let audio_segments = [[0.15], [0.35], [0.7]];
+        let mut published = Vec::new();
+
+        router.feed(&audio_segments[0]);
+        for audio in &audio_segments[1..] {
+            router.reset_with(|| published.push("clear"));
+            router.feed(audio);
+        }
+
+        assert!(matches!(rx.try_recv(), Ok(StreamCmd::Feed(audio)) if audio == audio_segments[0]));
+        let Ok(StreamCmd::Reset(intermediate_generation)) = rx.try_recv() else {
+            anyhow::bail!("expected first reset");
+        };
+        assert!(matches!(rx.try_recv(), Ok(StreamCmd::Feed(audio)) if audio == audio_segments[1]));
+        let Ok(StreamCmd::Reset(current_generation)) = rx.try_recv() else {
+            anyhow::bail!("expected second reset");
+        };
+        assert!(matches!(rx.try_recv(), Ok(StreamCmd::Feed(audio)) if audio == audio_segments[2]));
+
+        router.publish_preview(original_generation, || published.push("stale"));
+        router.publish_preview(intermediate_generation, || published.push("stale"));
+        router.publish_preview(current_generation, || published.push("fresh"));
+        assert_eq!(published, ["clear", "clear", "fresh"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_live_dictation_recovers_after_a_preview_callback_unwinds() {
+        let router = StreamRouter::new();
+        let (rx, original_generation) = router.open();
+        let unwind = std::panic::catch_unwind(|| {
+            router.publish_preview(original_generation, || {
+                // livespec-justify rust.no_panic: exercise recovery from a test callback unwinding.
+                panic!("simulated preview callback failure");
+            });
+        });
+        assert!(unwind.is_err());
+
+        router.reset_with(|| {});
+        assert!(matches!(rx.try_recv(), Ok(StreamCmd::Reset(_))));
+    }
+
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
     }
@@ -2627,6 +2756,7 @@ mod tests {
     fn optional_text_transform_falls_back_to_raw_text_after_panic() {
         let raw = "原始轉錄。".to_string();
         let result = fail_open_text_transform(raw.clone(), |_| {
+            // livespec-justify rust.no_panic: exercise recovery when a test-only transform unwinds.
             panic!("simulated optional cleanup failure")
         });
 

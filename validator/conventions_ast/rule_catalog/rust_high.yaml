@@ -1,0 +1,97 @@
+rules:
+  - id: rust.no_unwrap
+    title: No unwrap in production Rust
+    language: rust
+    domain: code
+    decision_kind: executable
+    decidability: ast
+    precision: high
+    severity: error
+    enforcement: mode
+    source_path: ai-ressources/code-conventions/rust.md
+    source_anchor: "#type-system"
+    source_hash: sha256:ec9653405df81ffc62873615338b0d9e4c1c734e2d8fa4ff5dbd9f25422405d7
+    backend: ast-grep
+    detector: rust.no_unwrap
+    patterns:
+      - kind: sg_yaml
+        value: |
+          id: rust.no_unwrap
+          language: Rust
+          rule:
+            pattern: $RECEIVER.unwrap()
+    fixtures:
+      pass: .specs/conventions/ast-fixtures/conventions_ast/rust/no_unwrap/pass.rs
+      fail: .specs/conventions/ast-fixtures/conventions_ast/rust/no_unwrap/fail.rs
+    deterministic_test_evidence:
+      - test: tests/test_conventions_ast_multilang.py
+        pass_fixture: .specs/conventions/ast-fixtures/conventions_ast/rust/no_unwrap/pass.rs
+        fail_fixture: .specs/conventions/ast-fixtures/conventions_ast/rust/no_unwrap/fail.rs
+    justification:
+      required: true
+      accepted_window: adjacent_comment_block
+      rule_id_required: true
+  - id: rust.no_expect
+    title: No expect in production Rust
+    language: rust
+    domain: code
+    decision_kind: executable
+    decidability: ast
+    precision: high
+    severity: error
+    enforcement: mode
+    source_path: ai-ressources/code-conventions/rust.md
+    source_anchor: "#type-system"
+    source_hash: sha256:ec9653405df81ffc62873615338b0d9e4c1c734e2d8fa4ff5dbd9f25422405d7
+    backend: ast-grep
+    detector: rust.no_expect
+    patterns:
+      - kind: sg_yaml
+        value: |
+          id: rust.no_expect
+          language: Rust
+          rule:
+            pattern: $RECEIVER.expect($MESSAGE)
+    fixtures:
+      pass: .specs/conventions/ast-fixtures/conventions_ast/rust/no_expect/pass.rs
+      fail: .specs/conventions/ast-fixtures/conventions_ast/rust/no_expect/fail.rs
+    deterministic_test_evidence:
+      - test: tests/test_conventions_ast_multilang.py
+        pass_fixture: .specs/conventions/ast-fixtures/conventions_ast/rust/no_expect/pass.rs
+        fail_fixture: .specs/conventions/ast-fixtures/conventions_ast/rust/no_expect/fail.rs
+    justification:
+      required: true
+      accepted_window: adjacent_comment_block
+      rule_id_required: true
+  - id: rust.no_panic
+    title: No panic in production Rust paths
+    language: rust
+    domain: code
+    decision_kind: executable
+    decidability: ast
+    precision: high
+    severity: error
+    enforcement: mode
+    source_path: ai-ressources/code-conventions/rust.md
+    source_anchor: "#error-handling"
+    source_hash: sha256:ec9653405df81ffc62873615338b0d9e4c1c734e2d8fa4ff5dbd9f25422405d7
+    backend: ast-grep
+    detector: rust.no_panic
+    patterns:
+      - kind: sg_yaml
+        value: |
+          id: rust.no_panic
+          language: Rust
+          rule:
+            pattern: panic!($$$ARGS)
+    fixtures:
+      pass: .specs/conventions/ast-fixtures/conventions_ast/rust/no_panic/pass.rs
+      fail: .specs/conventions/ast-fixtures/conventions_ast/rust/no_panic/fail.rs
+    deterministic_test_evidence:
+      - test: tests/test_conventions_ast_multilang.py
+        pass_fixture: .specs/conventions/ast-fixtures/conventions_ast/rust/no_panic/pass.rs
+        fail_fixture: .specs/conventions/ast-fixtures/conventions_ast/rust/no_panic/fail.rs
+    justification:
+      required: true
+      accepted_window: adjacent_comment_block
+      rule_id_required: true

@@ -252,7 +252,9 @@ impl ShortcutAction for TranscribeAction {
 
         let mut recording_error: Option<String> = None;
         let recording_start_time = Instant::now();
-        match rm.try_start_recording(&binding_id, vad_policy) {
+        let allow_live_reset =
+            should_use_streaming_overlay(settings.overlay_style, uses_stream_path);
+        match rm.try_start_recording(&binding_id, vad_policy, allow_live_reset) {
             Ok(readiness) => {
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",
@@ -305,7 +307,7 @@ impl ShortcutAction for TranscribeAction {
                     }
 
                     debug!("Microphone is receiving samples; recording is ready");
-                    utils::emit_recording_ready(&app_clone);
+                    utils::emit_recording_ready(&app_clone, generation);
 
                     // The start chime is a readiness cue, so it must follow the
                     // first real input callback rather than Stream::play() or a

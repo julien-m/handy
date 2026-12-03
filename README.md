@@ -245,6 +245,10 @@ The tray menu has **Add a Replacement…** and **Add to Vocabulary…**. Each op
 
 The tray menu has a **Recent Transcripts** submenu with the 5 newest transcripts (time and the start of the text). Click one to copy its full text (the post-processed text when there is one), then paste it wherever you need, for example when an automatic paste went to the wrong place.
 
+### Reset a live dictation
+
+While the Live overlay is listening, click the circular arrow next to the cross to start your dictation over. Handy clears the preview and discards the audio captured so far. Keep speaking, then use your usual shortcut to finish. The cross still cancels the recording.
+
 ### Long dictations
 
 With a transcribe-cpp model, a recording longer than 30 seconds is transcribed in pieces cut at quiet moments, then the texts are joined. Long dictations no longer fail when the model starts repeating itself, and **Retry** in the history recovers a long recording that failed before. In the History tab, a long transcript shows 10 lines and scrolls inside its entry.

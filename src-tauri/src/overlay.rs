@@ -582,7 +582,7 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
 /// Notify the visible recording overlay that the input stream has delivered its
 /// first sample chunk. Audio feedback uses the same backend readiness signal,
 /// but this targeted event is skipped when overlays are disabled.
-pub fn emit_recording_ready(app_handle: &AppHandle) {
+pub fn emit_recording_ready(app_handle: &AppHandle, capture_generation: u64) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -592,7 +592,12 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
     // and then get reset back to the arming state by the frontend.
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
-        let _ = handle.emit_to("recording_overlay", "recording-ready", ());
+        if handle
+            .state::<std::sync::Arc<crate::managers::audio::AudioRecordingManager>>()
+            .is_recording_readiness_current(capture_generation)
+        {
+            let _ = handle.emit_to("recording_overlay", "recording-ready", capture_generation);
+        }
     });
 }
 

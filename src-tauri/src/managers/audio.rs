@@ -239,7 +239,10 @@ const WHISPER_SAMPLE_RATE: usize = 16000;
 #[derive(Clone, Debug)]
 pub enum RecordingState {
     Idle,
-    Recording { binding_id: String },
+    Recording {
+        binding_id: String,
+        allow_live_reset: bool,
+    },
     Stopping,
 }
 
@@ -691,6 +694,7 @@ impl AudioRecordingManager {
         &self,
         binding_id: &str,
         vad_policy: VadPolicy,
+        allow_live_reset: bool,
     ) -> Result<RecordingReadiness, String> {
         let mut state = self.state.lock().unwrap();
 
@@ -723,6 +727,7 @@ impl AudioRecordingManager {
                             &mut state,
                             RecordingState::Recording {
                                 binding_id: binding_id.to_string(),
+                                allow_live_reset,
                             },
                         );
                         debug!("Recording requested for binding {binding_id}");
@@ -847,6 +852,28 @@ impl AudioRecordingManager {
         self.cancel_generation.load(Ordering::Acquire) != generation
     }
 
+    // @spec FR-002: Cut audio within the active session — .specs/features/025-reset-live-dictation/spec.md#fr-002
+    /// Discard this recording's audio prefix and reset live decoding at the same cutoff.
+    pub(crate) fn reset_recording(&self, binding_id: &str, capture_generation: u64) {
+        let state = priority::lock(&self.state);
+        if !self.is_recording_readiness_current(capture_generation)
+            || !matches!(&*state, RecordingState::Recording {
+                binding_id: active,
+                allow_live_reset: true,
+            } if active == binding_id)
+        {
+            return;
+        }
+        let router = Arc::clone(&self.stream_router);
+        let app = self.app_handle.clone();
+        let queued = priority::lock(&self.recorder)
+            .as_ref()
+            .is_some_and(|recorder| recorder.reset_recording(move || router.reset(&app)));
+        if !queued {
+            warn!("Could not reset dictation: microphone capture is no longer available");
+        }
+    }
+
     pub fn stop_recording(&self, binding_id: &str, cancel_generation: u64) -> Option<Vec<f32>> {
         self.invalidate_recording_readiness();
         let mut state = self.state.lock().unwrap();
@@ -854,6 +881,7 @@ impl AudioRecordingManager {
         match *state {
             RecordingState::Recording {
                 binding_id: ref active,
+                ..
             } if active == binding_id => {
                 self.set_state(&mut state, RecordingState::Stopping);
                 drop(state);

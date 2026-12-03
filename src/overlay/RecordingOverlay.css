@@ -315,6 +315,11 @@
   gap: 10px;
   justify-self: end;
 }
+.sbase-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
 .sdot {
   width: 7px;
   height: 7px;
@@ -434,6 +439,14 @@
   width: 9px;
   height: 9px;
   display: block;
+}
+.sx-reset svg {
+  width: 12px;
+  height: 12px;
+}
+.sx-reset:focus-visible {
+  outline: 2px solid var(--s-accent);
+  outline-offset: 1px;
 }
 .sx:hover {
   background: var(--s-accent-soft);

@@ -241,6 +241,10 @@ impl InputEvent {
 /// production transitions without a Tauri `AppHandle` or real timers.
 #[derive(Debug, PartialEq, Eq)]
 enum Effect {
+    Reset {
+        binding_id: String,
+        capture_generation: u64,
+    },
     Start {
         binding_id: String,
         hotkey_string: String,
@@ -254,6 +258,7 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
+    Reset(u64),
     Cancel {
         recording_was_active: bool,
     },
@@ -801,6 +806,13 @@ impl TranscriptionCoordinator {
         }
     }
 
+    /// Serialize a live reset with the shortcut actions for this capture.
+    pub(crate) fn reset_dictation(&self, capture_generation: u64) {
+        if self.tx.send(Command::Reset(capture_generation)).is_err() {
+            warn!("Could not reset dictation: shortcut coordinator is unavailable");
+        }
+    }
+
     /// Tells the coordinator that the recording's input was lost.
     pub fn notify_input_lost(&self) {
         if self.tx.send(Command::InputLost).is_err() {
@@ -868,6 +880,14 @@ fn dispatch(
             None
         }
         Command::Input(input) => state.on_input(input, now),
+        // @spec FR-002: Preserve shortcut ownership on reset — .specs/features/025-reset-live-dictation/spec.md#fr-002
+        Command::Reset(capture_generation) => match &state.stage {
+            Stage::Recording(binding_id) => Some(Effect::Reset {
+                binding_id: binding_id.clone(),
+                capture_generation,
+            }),
+            Stage::Idle | Stage::Processing => None,
+        },
         Command::Cancel {
             recording_was_active,
         } => {
@@ -913,6 +933,12 @@ fn next_command(
 
 fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
     match effect {
+        Effect::Reset {
+            binding_id,
+            capture_generation,
+        } => app
+            .state::<Arc<AudioRecordingManager>>()
+            .reset_recording(&binding_id, capture_generation),
         Effect::Start {
             binding_id,
             hotkey_string,
@@ -1189,7 +1215,7 @@ mod tests {
             match effect {
                 Some(Effect::Start { .. }) => starts += 1,
                 Some(Effect::Stop { .. }) => stops += 1,
-                None => {}
+                Some(Effect::Reset { .. }) | None => {}
             }
         }
 
@@ -1933,6 +1959,54 @@ mod multi_shortcut_tests {
         let effect = state.feed(key(mode, A, true), t0);
         assert!(is_start(&effect), "A must start the session");
         state
+    }
+
+    #[test]
+    fn reset_live_dictation_keeps_the_starting_shortcut_owner() {
+        let start = Instant::now();
+        let capture_generation = 1;
+        let mut gate = InputGate::default();
+        let mut idle = CoordinatorState::new();
+        assert_eq!(
+            dispatch(
+                &mut idle,
+                &mut gate,
+                Command::Reset(capture_generation),
+                start
+            ),
+            None
+        );
+
+        let mode = ShortcutActivation::Toggle;
+        let mut state = started_by_a(mode, start);
+        assert_eq!(
+            dispatch(
+                &mut state,
+                &mut gate,
+                Command::Reset(capture_generation),
+                start + ms(100)
+            ),
+            Some(Effect::Reset {
+                binding_id: ACTION.to_string(),
+                capture_generation,
+            })
+        );
+        assert_eq!(
+            state.feed(key(mode, B, true), start + ms(500)),
+            Some(Effect::Stop {
+                binding_id: ACTION.to_string(),
+                hotkey_string: A.to_string(),
+            })
+        );
+        assert_eq!(
+            dispatch(
+                &mut state,
+                &mut gate,
+                Command::Reset(capture_generation),
+                start + ms(600)
+            ),
+            None
+        );
     }
 
     // @spec AC-003: Toggle stops with any shortcut of the action — .specs/features/004-multiple-dictation-shortcuts/spec.md#ac-003

@@ -1,4 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
+import { RotateCcw } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
@@ -33,7 +34,10 @@ const RecordingOverlay: React.FC = () => {
   // `Stream::play()` returning does not mean hardware callbacks are flowing.
   // Stay visually in an arming state until the backend processes the first
   // actual microphone sample chunk.
-  const [captureReady, setCaptureReady] = useState(false);
+  const [captureGeneration, setCaptureGeneration] = useState<number | null>(
+    null,
+  );
+  const captureReady = captureGeneration !== null;
   // Recording starts while the model loads in the background. Say so, otherwise
   // a cold start looks like an empty Live preview that ignores speech, then a
   // hung "Transcribing..." spinner. Once recording stops, any in-flight load is
@@ -45,6 +49,7 @@ const RecordingOverlay: React.FC = () => {
   // Latched per Live session: once the loading notice has opened the panel, keep
   // it open after the load so it doesn't collapse and reopen when text arrives.
   const [loadNoticeShown, setLoadNoticeShown] = useState(false);
+  const [hasShownText, setHasShownText] = useState(false);
   const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
   const [streamText, setStreamText] = useState<StreamTextEvent>({
     committed: "",
@@ -88,10 +93,11 @@ const RecordingOverlay: React.FC = () => {
         // recording-ready while the awaits below are in flight; resetting after
         // them would overwrite that event and leave the overlay stuck arming.
         if (overlayState === "recording" || overlayState === "streaming") {
-          setCaptureReady(false);
+          setCaptureGeneration(null);
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
+          setHasShownText(false);
         }
 
         await syncLanguageFromSettings();
@@ -120,13 +126,16 @@ const RecordingOverlay: React.FC = () => {
 
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
-        setCaptureReady(false);
+        setCaptureGeneration(null);
       });
 
-      const unlistenReady = await listen("recording-ready", () => {
-        setElapsed(0);
-        setCaptureReady(true);
-      });
+      const unlistenReady = await listen<number>(
+        "recording-ready",
+        ({ payload }) => {
+          setElapsed(0);
+          setCaptureGeneration(payload);
+        },
+      );
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
         const newLevels = event.payload as number[];
@@ -141,6 +150,9 @@ const RecordingOverlay: React.FC = () => {
       });
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
+        const { committed, tentative } = event.payload;
+        if (committed || tentative) setHasShownText(true);
+        else pinnedRef.current = true;
         setStreamText(event.payload);
       });
 
@@ -272,9 +284,23 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
-  // dot (left) | waveform (center) | timer + cancel (right) — same structure for
-  // pill & panel, so the Live morph is a pure width change.
-  const listeningRow = (showTimer: boolean, showCancel: boolean) => (
+  // @spec FR-001: Reset in the live listening row — .specs/features/025-reset-live-dictation/spec.md#fr-001
+  const resetLabel = t("overlay.resetDictation");
+  const resetButton = captureGeneration !== null && (
+    <button
+      type="button"
+      className="sx sx-reset"
+      aria-label={resetLabel}
+      title={resetLabel}
+      data-testid={`${extras.screen}-reset-dictation-button`}
+      onClick={() => void commands.resetLiveDictation(captureGeneration)}
+    >
+      <RotateCcw aria-hidden="true" />
+    </button>
+  );
+
+  // Keep the waveform centered across the live pill and panel.
+  const listeningRow = (showTimer: boolean, showReset: boolean) => (
     <div className="sbase">
       <div className="sbase-l">
         <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
@@ -286,7 +312,10 @@ const RecordingOverlay: React.FC = () => {
             {fmtTime(elapsed)}
           </span>
         )}
-        {showCancel && cancelBtn}
+        <div className="sbase-actions">
+          {showReset && resetButton}
+          {cancelBtn}
+        </div>
       </div>
     </div>
   );
@@ -315,7 +344,10 @@ const RecordingOverlay: React.FC = () => {
     // transcript stays put under a working spinner instead of collapsing and
     // squishing the text mid-stream. Only fall back to the small working pill
     // when there was no text to preserve.
-    const open = hasText || loadingNotice || (loadNoticeShown && !working);
+    // Keep the controls in place when reset clears text during capture.
+    const open =
+      hasText ||
+      (!working && (loadingNotice || loadNoticeShown || hasShownText));
     const collapsed = working && !hasText;
 
     return (
@@ -379,7 +411,7 @@ const RecordingOverlay: React.FC = () => {
       >
         {working
           ? workingRow(workLabel, true)
-          : listeningRow(withDestination, true)}
+          : listeningRow(withDestination, false)}
       </div>
     </IndicatorStack>
   );

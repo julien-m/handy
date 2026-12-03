@@ -1326,6 +1326,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "Reset dictation",
     "transcribing": "Transcribing...",
     "processing": "Processing...",
     "loadingModel": "Loading model...",

@@ -56,6 +56,7 @@ exclusions:
 - build/**
 - coverage/**
 - dist/**
+- src-tauri/target/**
 - node_modules/**
 - playwright-report/**
 - '**/__pycache__/**'

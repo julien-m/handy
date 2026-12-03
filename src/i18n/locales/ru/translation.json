@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "Начать диктовку заново",
     "transcribing": "Расшифровка...",
     "processing": "Обработка...",
     "loadingModel": "Загрузка модели...",

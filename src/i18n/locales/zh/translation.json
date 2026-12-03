@@ -1323,6 +1323,7 @@
     }
   },
   "overlay": {
+    "resetDictation": "重新开始听写",
     "transcribing": "正在转录...",
     "processing": "处理中...",
     "loadingModel": "正在加载模型...",
