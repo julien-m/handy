@@ -2,7 +2,7 @@
 
 > Specification registry for Handy. All artifacts produced by LiveSpec are indexed here.
 >
-> Last updated: 2026-12-03
+> Last updated: 2026-12-04
 
 ---
 
@@ -59,6 +59,7 @@
 | 023 | Settings Survive Another Handy Version | In Progress | 2026-11-07 | 2026-11-07 | [spec](features/023-settings-backups/spec.md) |
 | 024 | Transcription Engine Selector | In Progress | 2026-11-23 | 2026-11-23 | [spec](features/024-transcription-engine/spec.md) |
 | 025 | Reset a Live Dictation | Implemented | 2026-12-03 | 2026-12-03 | [spec](features/025-reset-live-dictation/spec.md) |
+| 026 | Edit the Live Transcript | Implemented | 2026-12-04 | 2026-12-04 | [spec](features/026-edit-live-transcript/spec.md) |
 <!-- readme:features:end -->
 
 
@@ -84,6 +85,8 @@
 
 | Date | Type | Description |
 |---|---|---|
+| 2026-12-04 | Feature | Edit the live transcript before insertion; new speech appends at the end. Read [026](features/026-edit-live-transcript/implementation.md). |
+| 2026-12-03 | Feature | Reset the live transcript and its audio while recording; read [025](features/025-reset-live-dictation/implementation.md). |
 | 2026-11-23 | Feature | Transcription engine setting (local / ChatGPT live with local fallback); read [024](features/024-transcription-engine/implementation.md). |
 | 2026-11-17 | Bugfix | Exact vocabulary occurrences protected from overlapping fuzzy corrections; read the [003 correction](features/003-recognition-vocabulary/implementation.md#exact-vocabulary-protection--2026-11-17). |
 | 2026-11-13 | Bugfix | First recovery drag after native handoff corrected; read the [010 evidence](features/010-recovery-bubble/implementation.md#first-gesture-after-native-drag-2026-11-13). |

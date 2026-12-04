@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Начать диктовку заново",
+    "liveTranscript": "Текст в реальном времени",
     "transcribing": "Расшифровка...",
     "processing": "Обработка...",
     "loadingModel": "Загрузка модели...",

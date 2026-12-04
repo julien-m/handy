@@ -1,10 +1,18 @@
 import { listen } from "@tauri-apps/api/event";
+import { platform } from "@tauri-apps/plugin-os";
 import { RotateCcw } from "lucide-react";
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
+  LiveDraft,
   StreamPhase,
   StreamPhaseEvent,
   StreamTextEvent,
@@ -14,6 +22,17 @@ import i18n, { syncLanguageFromSettings } from "@/i18n";
 import type { ModelStateEvent } from "@/lib/types/events";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import { IndicatorStack, useIndicatorExtras } from "./indicator-stack";
+import { snapshotText } from "./live-draft-model";
+import { LiveTranscriptField } from "./live-transcript-field";
+
+/** Only the macOS overlay can take the keyboard without activating Handy (026). */
+function overlayAcceptsTyping(): boolean {
+  try {
+    return platform() === "macos";
+  } catch {
+    return false;
+  }
+}
 
 type OverlayState = "recording" | "streaming" | "transcribing" | "processing";
 
@@ -55,6 +74,13 @@ const RecordingOverlay: React.FC = () => {
     committed: "",
     tentative: "",
   });
+  // 026: the user's edit of the live transcript, and the revision of its last update, which
+  // only increases within a capture so the backend can ignore late or pre-reset updates.
+  const [draft, setDraft] = useState<LiveDraft | null>(null);
+  const draftRevisionRef = useRef(0);
+  // 026: between a reset click and the backend's clearing snapshot (emitted at the audio cut),
+  // previews still describe the discarded speech; they are not shown, so no edit anchors on them.
+  const resetPendingRef = useRef(false);
   const [phase, setPhase] = useState<StreamPhase>("listening");
   const [workKind, setWorkKind] = useState<StreamWorkKind>("transcribing");
   const [elapsed, setElapsed] = useState(0);
@@ -98,6 +124,9 @@ const RecordingOverlay: React.FC = () => {
           setLevels(Array(WAVE_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
           setHasShownText(false);
+          setDraft(null);
+          draftRevisionRef.current = 0;
+          resetPendingRef.current = false;
         }
 
         await syncLanguageFromSettings();
@@ -151,6 +180,11 @@ const RecordingOverlay: React.FC = () => {
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
         const { committed, tentative } = event.payload;
+        if (resetPendingRef.current) {
+          // Only the reset's clearing snapshot acknowledges it; older previews are dropped.
+          if (committed || tentative) return;
+          resetPendingRef.current = false;
+        }
         if (committed || tentative) setHasShownText(true);
         else pinnedRef.current = true;
         setStreamText(event.payload);
@@ -158,6 +192,8 @@ const RecordingOverlay: React.FC = () => {
 
       const unlistenPhase = await events.streamPhaseEvent.listen((event) => {
         const payload: StreamPhaseEvent = event.payload;
+        // Once the capture ends, previews describe what the stop delivers.
+        if (payload.phase === "working") resetPendingRef.current = false;
         setPhase(payload.phase);
         if (payload.kind) setWorkKind(payload.kind);
       });
@@ -221,8 +257,34 @@ const RecordingOverlay: React.FC = () => {
     if (!el) return;
     // Fade the top edge only once text actually overflows the cap.
     setOverflowing(el.scrollHeight > el.clientHeight + 1);
-    if (pinnedRef.current) el.scrollTop = el.scrollHeight;
-  }, [streamText]);
+    // While the user edits, the scroll stays where the user put it (026).
+    const editing = el.contains(document.activeElement);
+    if (pinnedRef.current && !editing) el.scrollTop = el.scrollHeight;
+  }, [streamText, draft]);
+
+  // @spec FR-003: Send each edit with a newer revision — .specs/features/026-edit-live-transcript/spec.md#fr-003
+  const handleDraft = useCallback(
+    (edited: LiveDraft) => {
+      setDraft(edited);
+      if (captureGeneration === null) return;
+      draftRevisionRef.current += 1;
+      void commands.updateLiveDraft(
+        captureGeneration,
+        draftRevisionRef.current,
+        edited,
+      );
+    },
+    [captureGeneration],
+  );
+
+  const handleKeyboard = useCallback(
+    (wanted: boolean) => {
+      // The backend gives the keyboard only while this capture is still recording.
+      if (wanted && captureGeneration === null) return;
+      void commands.setOverlayKeyboard(captureGeneration ?? 0, wanted);
+    },
+    [captureGeneration],
+  );
 
   // `session` re-runs this when a new Live session starts mid-load (e.g. a
   // retry during a cold load), since the reset doesn't change the other deps.
@@ -235,7 +297,6 @@ const RecordingOverlay: React.FC = () => {
     pinnedRef.current = true;
     setOverflowing(false);
   }, [session]);
-
   if (!isVisible && !extras.hasNotices) return null;
   const stack = extras.stack;
 
@@ -293,7 +354,18 @@ const RecordingOverlay: React.FC = () => {
       aria-label={resetLabel}
       title={resetLabel}
       data-testid={`${extras.screen}-reset-dictation-button`}
-      onClick={() => void commands.resetLiveDictation(captureGeneration)}
+      onClick={() => {
+        // 026: the edit belongs to the discarded speech. The backend's serialized reset clears
+        // it and refuses every edit up to this revision; previews wait for its clearing snapshot.
+        setDraft(null);
+        setStreamText({ committed: "", tentative: "" });
+        pinnedRef.current = true;
+        resetPendingRef.current = true;
+        void commands.resetLiveDictation(
+          captureGeneration,
+          draftRevisionRef.current,
+        );
+      }}
     >
       <RotateCcw aria-hidden="true" />
     </button>
@@ -337,6 +409,7 @@ const RecordingOverlay: React.FC = () => {
     const hasText =
       streamText.committed.length > 0 || streamText.tentative.length > 0;
     const working = phase === "working";
+    const editable = !working && captureReady && overlayAcceptsTyping();
     // While listening, a slow model load opens the panel with a notice where the
     // text would be, so speech that isn't transcribing yet doesn't look ignored.
     const loadingNotice = modelLoadSlow && !working && !hasText;
@@ -366,20 +439,27 @@ const RecordingOverlay: React.FC = () => {
                 ref={capRef}
                 onScroll={handleStreamScroll}
               >
-                <p>
-                  {loadingNotice && (
+                {loadingNotice ? (
+                  <p>
                     <span className="sloading">
                       {t("overlay.loadingModel")}
                     </span>
-                  )}
-                  <span className="committed">
-                    {streamText.committed ? streamText.committed + " " : ""}
-                  </span>
-                  <span className="tentative">{streamText.tentative}</span>
-                  {/* Drop the blinking caret once finalizing — it's no longer
-                      capturing, and a static spinner conveys the work. */}
-                  {!working && !loadingNotice && <span className="scaret" />}
-                </p>
+                  </p>
+                ) : (
+                  // 026: the transcript is a field the user can edit before insertion.
+                  <LiveTranscriptField
+                    snapshot={snapshotText(
+                      streamText.committed,
+                      streamText.tentative,
+                    )}
+                    draft={draft}
+                    editable={editable}
+                    label={t("overlay.liveTranscript")}
+                    testId={`${extras.screen}-live-transcript`}
+                    onDraft={handleDraft}
+                    onKeyboard={handleKeyboard}
+                  />
+                )}
               </div>
             </div>
           </div>

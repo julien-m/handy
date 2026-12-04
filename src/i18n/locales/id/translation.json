@@ -1327,6 +1327,7 @@
   },
   "overlay": {
     "resetDictation": "Mulai ulang dikte",
+    "liveTranscript": "Transkrip langsung",
     "transcribing": "Mentranskripsikan...",
     "processing": "Memproses...",
     "loadingModel": "Memuat model...",

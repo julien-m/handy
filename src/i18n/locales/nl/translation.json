@@ -1327,6 +1327,7 @@
   },
   "overlay": {
     "resetDictation": "Dicteren opnieuw beginnen",
+    "liveTranscript": "Live transcriptie",
     "transcribing": "Transcriberen...",
     "processing": "Verwerken...",
     "loadingModel": "Model laden...",

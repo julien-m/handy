@@ -36,6 +36,15 @@
   --dark-s-border: color-mix(in srgb, var(--color-text) 12%, transparent);
   --light-s-hair: color-mix(in srgb, var(--color-mid-gray) 12%, transparent);
   --dark-s-hair: color-mix(in srgb, var(--color-text) 8%, transparent);
+  /* Live transcript field (026): focus ring and text selection. The light logo
+     pink is too pale on the light surface (1.89:1), so light uses the deeper UI
+     pink: 3.50:1 against #fbfbfb, near-black selected text 5.27:1 on it. Dark
+     keeps the accent pink: 6.23:1 against #2c2b29, dark selected text 8.44:1. */
+  --light-s-field-ring: var(--color-background-ui);
+  --dark-s-field-ring: var(--color-logo-primary);
+  --light-s-field-selection: var(--color-background-ui);
+  --dark-s-field-selection: var(--color-logo-primary);
+  --s-field-selection-text: var(--light-color-text);
 
   /* Active neutrals — default light, flipped by the media query below or forced
      by `data-theme`. */
@@ -44,6 +53,8 @@
   --s-faint: var(--light-s-faint);
   --s-border: var(--light-s-border);
   --s-hair: var(--light-s-hair);
+  --s-field-ring: var(--light-s-field-ring);
+  --s-field-selection: var(--light-s-field-selection);
 
   /* Card geometry — single source of truth for the visible overlay sizes. The
      native overlay window (overlay.rs) is sized from these: it must be at least
@@ -66,6 +77,8 @@
     --s-faint: var(--dark-s-faint);
     --s-border: var(--dark-s-border);
     --s-hair: var(--dark-s-hair);
+    --s-field-ring: var(--dark-s-field-ring);
+    --s-field-selection: var(--dark-s-field-selection);
   }
 }
 
@@ -84,6 +97,8 @@
   --s-faint: var(--light-s-faint);
   --s-border: var(--light-s-border);
   --s-hair: var(--light-s-hair);
+  --s-field-ring: var(--light-s-field-ring);
+  --s-field-selection: var(--light-s-field-selection);
 }
 
 :root[data-theme="dark"] {
@@ -92,6 +107,8 @@
   --s-faint: var(--dark-s-faint);
   --s-border: var(--dark-s-border);
   --s-hair: var(--dark-s-hair);
+  --s-field-ring: var(--dark-s-field-ring);
+  --s-field-selection: var(--dark-s-field-selection);
 }
 
 /* ============================================================
@@ -152,7 +169,8 @@
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 18px);
 }
-.ov-stage.top .stext-cap p {
+.ov-stage.top .stext-cap p,
+.ov-stage.top .stext-field {
   /* Top-anchor short text just under the pill; on overflow the cap still pins to
      the bottom (newest visible) and older lines fade off the top, same as bottom. */
   margin: 0;
@@ -268,27 +286,11 @@
      justify-content:flex-end overflow bug that makes the top unscrollable. */
   margin: auto 0 0;
 }
-.stext-cap .tentative {
-  color: inherit;
-}
 .stext-cap .sloading {
   color: var(--s-muted);
 }
-.scaret {
-  display: inline-block;
-  width: 2px;
-  height: 1.02em;
-  translate: 0 3px;
-  margin-left: 1px;
-  background: var(--s-accent);
-  border-radius: 2px;
-  animation: scaret-blink 1.05s steps(1) infinite;
-}
-@keyframes scaret-blink {
-  50% {
-    opacity: 0;
-  }
-}
+
+/* Live transcript field (026): leaf rules in live-transcript-field.css. */
 
 /* base row — dot (left) | waveform (center) | timer + cancel (right).
    Same structure for pill & panel; the dot stays anchored left in both. */

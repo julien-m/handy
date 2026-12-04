@@ -5,6 +5,8 @@
 
 ---
 
+## 2026-12-04 — [Feature 026] Edit the live transcript of ChatGPT or a local live model before insertion. New speech always appends at the end, and the edited text goes through the usual output. Version 0.11.0. Read the [implementation and checks](features/026-edit-live-transcript/implementation.md).
+
 ## 2026-12-03 — [Feature 025] Reset the live transcript and its captured audio from the listening overlay while keeping the recording active. Read the [implementation and checks](features/025-reset-live-dictation/implementation.md).
 
 ## 2026-11-25 — [Bugfix 024] ChatGPT dictation can start without a local model. General settings show its language hint and hide local translation controls.

@@ -1,7 +1,7 @@
 {
   "name": "handy-app",
   "private": true,
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -28,6 +28,8 @@
     "test:transcription-engine": "bun test src/components/settings/transcription-engine src/components/onboarding/model-card-render.test.tsx src/components/model-selector/model-dropdown-render.test.tsx",
     "test:transcription-engine-ui": "playwright test tests/transcription-engine.spec.ts --reporter=line",
     "test:quick-add": "bun test src/overlay/quick-add-model.test.ts",
+    "test:live-transcript": "bun test src/overlay/live-draft-model.test.ts",
+    "test:live-transcript-ui": "playwright test tests/edit-live-transcript.spec.ts tests/reset-live-dictation.spec.ts --reporter=line",
     "test:recovery-bubble": "bun test src/overlay/recovery-preview.test.ts && bun test src/overlay/recovery-bubble-render.test.tsx",
     "test:vocabulary": "bun test src/stores/vocabulary-store.test.ts src/components/settings/vocabulary/vocabulary-model.test.ts src/components/settings/vocabulary/vocabulary-limit.test.ts src/components/settings/vocabulary/vocabulary-notices.test.tsx src/hooks/use-vocabulary.test.ts src/components/settings/vocabulary/vocabulary-retry.test.ts && bun test src/components/settings/vocabulary/vocabulary-status-render.test.tsx",
     "test:shortcut-states": "bun test src/components/settings/shortcut-draft-model.test.ts src/components/settings/shortcut-list-feedback.test.ts src/components/settings/record-request-model.test.ts && bun test src/components/settings/recorder-lifecycle.test.ts && bun test src/components/settings/shortcut-list-render.test.tsx && bun test src/components/settings/shortcut-list-dictation-keys-render.test.tsx",

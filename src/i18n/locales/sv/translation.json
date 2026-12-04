@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Börja om dikteringen",
+    "liveTranscript": "Direkttranskription",
     "transcribing": "Transkriberar...",
     "processing": "Bearbetar...",
     "loadingModel": "Laddar modell...",

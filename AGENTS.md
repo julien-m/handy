@@ -62,6 +62,7 @@ Handy is a cross-platform desktop speech-to-text application built with Tauri 2.
   - `transcription.rs` - Speech-to-text processing pipeline
   - `history.rs` - Transcription history storage
 - `transcription_engine/` - Engine selection (`transcription_engine` setting) and live remote engines behind the `LiveSession` contract; `chatgpt/` streams dictations to the ChatGPT dictation service with the Codex ChatGPT sign-in, falling back to the local model
+- `live_draft/` - Live transcript edited in the overlay before insertion: fenced draft store and the reconciliation shared with `src/overlay/live-draft-model.ts` (same cases in `src/overlay/live-draft-cases.json`)
 - `audio_toolkit/` - Low-level audio processing:
   - `audio/` - Device enumeration, recording, resampling
   - `vad/` - Voice Activity Detection (Silero VAD)

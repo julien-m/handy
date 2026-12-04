@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "音声入力をやり直す",
+    "liveTranscript": "リアルタイムの文字起こし",
     "transcribing": "文字起こし中…",
     "processing": "処理中…",
     "loadingModel": "モデルを読み込み中…",

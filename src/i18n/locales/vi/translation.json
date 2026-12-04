@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Bắt đầu lại phần đọc chính tả",
+    "liveTranscript": "Bản ghi trực tiếp",
     "transcribing": "Đang chuyển đổi...",
     "processing": "Đang xử lý...",
     "loadingModel": "Đang tải mô hình...",

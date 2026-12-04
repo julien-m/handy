@@ -16,6 +16,7 @@ mod dictation_output;
 pub mod engine_supervisor;
 mod helpers;
 mod input;
+mod live_draft;
 mod llm_client;
 mod main_window_placement;
 mod managers;
@@ -278,6 +279,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
     app_handle.manage(prompts::session::PromptSessions::default());
+    app_handle.manage(live_draft::LiveDraftStore::default());
     app_handle.manage(tray::TrayState::new());
     destination::app::install(app_handle);
     recovery::app::install(app_handle);
@@ -672,7 +674,7 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
             replay_at_recording_pace(&tm, &samples, !live_engine);
             let t = Instant::now();
             let streamed = if live_engine {
-                tm.finalize_stream(&replacements)
+                tm.finalize_stream(&replacements, None, live_engine)
             } else {
                 Ok(None)
             };
@@ -686,7 +688,7 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
                             return 1;
                         }
                     }
-                    tm.transcribe_dictation(samples.clone(), &replacements)
+                    tm.transcribe_dictation(samples.clone(), &replacements, None)
                 }
                 Err(e) => Err(e),
             };
@@ -861,6 +863,8 @@ macro_rules! handy_commands {
             show_main_window_command,
             commands::cancel_operation,
             commands::overlay::reset_live_dictation,
+            commands::overlay::update_live_draft,
+            commands::overlay::set_overlay_keyboard,
             commands::destination::destination_snapshot,
             commands::destination::destination_support,
             commands::destination::destination_menu,

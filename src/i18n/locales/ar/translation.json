@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "إعادة ضبط الإملاء",
+    "liveTranscript": "النص المباشر",
     "transcribing": "جاري التفريغ...",
     "processing": "جاري المعالجة...",
     "loadingModel": "جارٍ تحميل النموذج...",

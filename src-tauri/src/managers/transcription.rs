@@ -7,6 +7,7 @@ use crate::engine_supervisor::{
     DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
     StreamProgress, Unloading,
 };
+use crate::live_draft::LiveDraft;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{
@@ -149,6 +150,9 @@ pub struct StreamRouter {
     prefetch: Mutex<Option<prefetch::PrefetchHandle>>,
     /// True while `prefetch` holds a worker; checked first like `open`.
     prefetch_open: AtomicBool,
+    /// Text of the last preview published for the current generation, so an edited live
+    /// transcript (026) keeps its last words when no transcription succeeds. Never logged.
+    last_preview: Mutex<String>,
 }
 
 impl StreamRouter {
@@ -159,7 +163,22 @@ impl StreamRouter {
             preview_generation: AtomicU64::new(0),
             prefetch: Mutex::new(None),
             prefetch_open: AtomicBool::new(false),
+            last_preview: Mutex::new(String::new()),
         }
+    }
+
+    fn lock_last_preview(&self) -> MutexGuard<'_, String> {
+        self.last_preview
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Emit the preview of `generation` unless it was retired, and keep it as the last preview.
+    fn show_preview(&self, generation: u64, app: &AppHandle, committed: &str, tentative: &str) {
+        self.publish_preview(generation, || {
+            *self.lock_last_preview() = crate::live_draft::snapshot_text(committed, tentative);
+            emit_stream_text(app, committed, tentative);
+        });
     }
 
     fn lock_route(&self) -> MutexGuard<'_, Option<mpsc::Sender<StreamCmd>>> {
@@ -197,6 +216,7 @@ impl StreamRouter {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         let mut route = self.lock_route();
         let generation = self.preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.lock_last_preview().clear();
         *route = Some(tx);
         self.open.store(true, Ordering::Relaxed);
         (rx, generation)
@@ -214,6 +234,7 @@ impl StreamRouter {
         if let Some(tx) = route.as_ref() {
             let _ = tx.send(StreamCmd::Reset(generation));
         }
+        self.lock_last_preview().clear();
         clear_preview();
     }
 
@@ -914,6 +935,27 @@ impl TranscriptionManager {
         self.stream_active.load(Ordering::Acquire)
     }
 
+    /// The edited live transcript (026) when no transcription succeeded: the draft, then the
+    /// words of the last live preview (empty after a reset) dictated after it, through the same
+    /// native text stages as a final text. Neither text is logged.
+    pub fn edited_preview_text(
+        &self,
+        draft: &LiveDraft,
+        replacements: &CompiledReplacements,
+    ) -> String {
+        let last_preview = self.router.lock_last_preview().clone();
+        let settings = get_settings(&self.app_handle);
+        post_process_dictation_text(
+            last_preview,
+            &settings,
+            replacements,
+            false,
+            &OutputLanguageEvidence::Unknown,
+            &[],
+            Some(draft),
+        )
+    }
+
     /// Shared handle to the stream router, used by the audio recorder to feed
     /// real-time frames without going through Tauri state on every frame.
     pub fn stream_router(&self) -> Arc<StreamRouter> {
@@ -1077,9 +1119,7 @@ impl TranscriptionManager {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative, &languages);
-                    router.publish_preview(generation, || {
-                        emit_stream_text(&app_handle, &committed, &tentative);
-                    });
+                    router.show_preview(generation, &app_handle, &committed, &tentative);
                 }
                 perf.maybe_log();
             }
@@ -1238,9 +1278,12 @@ impl TranscriptionManager {
                 }
             }
             match session.as_mut().map(|s| s.poll()) {
-                Some(Ok(Some(live))) => self.router.publish_preview(generation, || {
-                    emit_stream_text(&self.app_handle, &live.committed, &live.tentative);
-                }),
+                Some(Ok(Some(live))) => self.router.show_preview(
+                    generation,
+                    &self.app_handle,
+                    &live.committed,
+                    &live.tentative,
+                ),
                 Some(Err(e)) => self.drop_live_session(&mut session, &e),
                 Some(Ok(None)) | None => {}
             }
@@ -1285,8 +1328,18 @@ impl TranscriptionManager {
     /// cancelled. There is no timeout here: waiting behind a model load is a
     /// queue position, not a failure (#1841), and the engine bounds the
     /// finalize itself by the audio it still has to decode. `replacements` is
-    /// the rule snapshot captured when this dictation started.
-    pub fn finalize_stream(&self, replacements: &CompiledReplacements) -> Result<Option<String>> {
+    /// the rule snapshot captured when this dictation started. `draft` is the live transcript
+    /// the user edited (026): the final text keeps it and processes only the words dictated
+    /// after it. `live_engine` tells a remote session (whose blank final text is a real
+    /// result) from a local stream: with a draft, a blank local stream returns `Ok(None)` so the
+    /// batch fallback runs, a blank remote one returns the draft, and any other result is final
+    /// even when the user emptied the draft.
+    pub fn finalize_stream(
+        &self,
+        replacements: &CompiledReplacements,
+        draft: Option<&LiveDraft>,
+        live_engine: bool,
+    ) -> Result<Option<String>> {
         let Some(tx) = self.router.take() else {
             return Ok(None);
         };
@@ -1300,16 +1353,30 @@ impl TranscriptionManager {
             Ok(Err(e)) => return Err(e.into()),
         };
 
+        if finalized.text.trim().is_empty() {
+            if let Some(draft) = draft {
+                // 026: a blank local stream lost the final audio, so the batch fallback still
+                // runs over the samples (`None`); a remote engine finalized with no word after
+                // the draft, so the user's draft is the text.
+                if !live_engine {
+                    return Ok(None);
+                }
+                self.maybe_unload_immediately("streaming transcription");
+                return Ok(Some(draft.text.clone()));
+            }
+        }
+
         let settings = get_settings(&self.app_handle);
         // Streaming models do not receive a decode prompt, so custom words
         // always go through the shared fuzzy post-correction path.
-        let filtered = post_process_transcription_text(
+        let filtered = post_process_dictation_text(
             finalized.text,
             &settings,
             replacements,
             false,
             &finalized.output_language,
             &finalized.supported_languages,
+            draft,
         );
 
         self.maybe_unload_immediately("streaming transcription");
@@ -1392,16 +1459,18 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         replacements: &CompiledReplacements,
     ) -> Result<String> {
-        self.transcribe_with(audio, replacements, None)
+        self.transcribe_with(audio, replacements, None, None)
     }
 
     // @spec FR-002: The stop reuses the pieces of its recording — .specs/features/022-transcribe-while-recording/spec.md#fr-002
     /// Transcribe the dictation just recorded, reusing the pieces its prefetch
-    /// worker transcribed while it was recorded.
+    /// worker transcribed while it was recorded. `draft` is the edited live transcript (026),
+    /// kept in front of the words dictated after it, as in [`Self::finalize_stream`].
     pub fn transcribe_dictation(
         &self,
         audio: Vec<f32>,
         replacements: &CompiledReplacements,
+        draft: Option<&LiveDraft>,
     ) -> Result<String> {
         let prefetched = self
             .router
@@ -1415,7 +1484,7 @@ impl TranscriptionManager {
         {
             return Err(EngineError::Cancelled.into());
         }
-        self.transcribe_with(audio, replacements, prefetched)
+        self.transcribe_with(audio, replacements, prefetched, draft)
     }
 
     fn transcribe_with(
@@ -1423,6 +1492,7 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         replacements: &CompiledReplacements,
         prefetched: Option<prefetch::Prefetched>,
+        draft: Option<&LiveDraft>,
     ) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1504,13 +1574,14 @@ impl TranscriptionManager {
         // Approximate correction applies to a non-empty vocabulary unless at least one term
         // reached the engine as recognition context (feature 003, AC-005).
         let post_started = Instant::now();
-        let filtered_result = post_process_transcription_text(
+        let filtered_result = post_process_dictation_text(
             run.text,
             &settings,
             replacements,
             run.context_applied,
             &output_language,
             &run.languages,
+            draft,
         );
 
         debug!("Stop timing: post-processing {:?}", post_started.elapsed());
@@ -1535,6 +1606,8 @@ impl TranscriptionManager {
 
         if final_result.is_empty() {
             info!("Transcription result is empty");
+        } else if draft.is_some() {
+            info!("Transcription result includes a live edit");
         } else {
             info!(
                 "Transcription result: {}",
@@ -2174,6 +2247,7 @@ fn transcribe_cpp_run_plan(
 /// model's unknown token, language evidence, Chinese script, word replacements, approximate
 /// correction outside replaced spans, filler removal and normalization (a panic keeps the text
 /// unchanged).
+#[cfg(test)]
 pub(crate) fn post_process_transcription_text(
     raw: String,
     settings: &AppSettings,
@@ -2182,30 +2256,50 @@ pub(crate) fn post_process_transcription_text(
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
+    post_process_dictation_text(
+        raw,
+        settings,
+        replacements,
+        context_applied,
+        output_language,
+        supported_languages,
+        None,
+    )
+}
+
+// @spec FR-004: The edited draft meets the unprocessed final text — .specs/features/026-edit-live-transcript/spec.md#fr-004
+/// Native final-text stages (quotes written as the model's unknown token, language evidence,
+/// Chinese script, word replacements, approximate correction outside replaced spans, filler
+/// removal and normalization) for a dictation whose live transcript may have been edited (026). With a draft, the text is aligned with the draft's anchor right after the
+/// script stage (the only stage the live preview also applies), so a word the later stages
+/// rewrite or remove is never taken for new speech; only the words dictated after the anchor
+/// go through replacements, correction, filler removal and normalization, and the draft text
+/// is kept verbatim in front of them. Language evidence still reads the whole text. A panic
+/// delivers the draft followed by the unprocessed new words.
+pub(crate) fn post_process_dictation_text(
+    raw: String,
+    settings: &AppSettings,
+    replacements: &CompiledReplacements,
+    context_applied: bool,
+    output_language: &OutputLanguageEvidence,
+    supported_languages: &[String],
+    draft: Option<&crate::live_draft::LiveDraft>,
+) -> String {
+    let fallback = match draft {
+        Some(draft) => crate::live_draft::compose(draft, &raw),
+        None => raw.clone(),
+    };
     let converts_script = settings.chinese_script != ChineseScript::AsTranscribed;
-    fail_open_text_transform(raw, |raw| {
+    fail_open_or(fallback, || {
         // Quotes the model wrote as its unknown token (Canary), before any stage reads the text.
         let raw = crate::unknown_token::restore_quotes(&raw);
-        // Last-resort language evidence: confidence-gated detection from the
-        // transcribed text itself, constrained to the model's languages. Only
-        // consulted when it can change the outcome (built-in gated fillers or
-        // Chinese script conversion).
-        let output_language = match output_language {
-            OutputLanguageEvidence::Unknown
-                if converts_script
-                    || (settings.filler_word_removal_enabled
-                        && settings.custom_filler_words.is_none()) =>
-            {
-                match detect_output_language(&raw, supported_languages) {
-                    Some(language) => {
-                        debug!("Text-based language detection resolved '{}'", language);
-                        OutputLanguageEvidence::TextDetected(language)
-                    }
-                    None => OutputLanguageEvidence::Unknown,
-                }
-            }
-            other => other.clone(),
-        };
+        let output_language = resolve_output_language(
+            &raw,
+            settings,
+            converts_script,
+            output_language,
+            supported_languages,
+        );
 
         // Convert the script before custom words so they match in the script
         // the user writes in. Only output known to be Chinese is touched, so
@@ -2220,18 +2314,53 @@ pub(crate) fn post_process_transcription_text(
             _ => raw,
         };
 
-        // @spec FR-004: Correction only when no context was sent — .specs/features/003-recognition-vocabulary/spec.md#fr-004
-        let corrected = replace_then_correct(&raw, settings, replacements, context_applied);
+        let finish = |text: &str| {
+            // @spec FR-004: Correction only when no context was sent — .specs/features/003-recognition-vocabulary/spec.md#fr-004
+            let corrected = replace_then_correct(text, settings, replacements, context_applied);
 
-        let without_fillers = remove_filler_words(
-            &corrected,
-            &output_language,
-            &settings.custom_filler_words,
-            settings.filler_word_removal_enabled,
-        );
+            let without_fillers = remove_filler_words(
+                &corrected,
+                &output_language,
+                &settings.custom_filler_words,
+                settings.filler_word_removal_enabled,
+            );
 
-        normalize_transcription_output(&without_fillers)
+            normalize_transcription_output(&without_fillers)
+        };
+        match draft {
+            Some(draft) => crate::live_draft::compose_with(draft, &raw, finish),
+            None => finish(&raw),
+        }
     })
+}
+
+/// Last-resort language evidence: confidence-gated detection from the
+/// transcribed text itself, constrained to the model's languages. Only
+/// consulted when it can change the outcome (built-in gated fillers or
+/// Chinese script conversion).
+fn resolve_output_language(
+    raw: &str,
+    settings: &AppSettings,
+    converts_script: bool,
+    output_language: &OutputLanguageEvidence,
+    supported_languages: &[String],
+) -> OutputLanguageEvidence {
+    match output_language {
+        OutputLanguageEvidence::Unknown
+            if converts_script
+                || (settings.filler_word_removal_enabled
+                    && settings.custom_filler_words.is_none()) =>
+        {
+            match detect_output_language(raw, supported_languages) {
+                Some(language) => {
+                    debug!("Text-based language detection resolved '{}'", language);
+                    OutputLanguageEvidence::TextDetected(language)
+                }
+                None => OutputLanguageEvidence::Unknown,
+            }
+        }
+        other => other.clone(),
+    }
 }
 
 // @spec AC-007: Replacement pipeline position — .specs/features/002-word-replacements/spec.md#ac-007
@@ -2317,14 +2446,11 @@ impl PreviewScript {
 }
 
 /// Optional text cleanup must never discard a successful model result. The
-/// transform is pure and owns its input, so recovering the untouched text is
-/// safe even if a bug in custom-word or filler filtering unwinds.
-fn fail_open_text_transform<F>(raw: String, transform: F) -> String
-where
-    F: FnOnce(String) -> String,
-{
-    let fallback = raw.clone();
-    match catch_unwind(AssertUnwindSafe(|| transform(raw))) {
+/// transform is pure, so returning `fallback` (the untouched text, or the edited
+/// draft with the unprocessed new words) is safe even if a bug in custom-word or
+/// filler filtering unwinds.
+fn fail_open_or(fallback: String, transform: impl FnOnce() -> String) -> String {
+    match catch_unwind(AssertUnwindSafe(transform)) {
         Ok(processed) => processed,
         Err(payload) => {
             error!(
@@ -2755,7 +2881,7 @@ mod tests {
     #[test]
     fn optional_text_transform_falls_back_to_raw_text_after_panic() {
         let raw = "原始轉錄。".to_string();
-        let result = fail_open_text_transform(raw.clone(), |_| {
+        let result = fail_open_or(raw.clone(), || {
             // livespec-justify rust.no_panic: exercise recovery when a test-only transform unwinds.
             panic!("simulated optional cleanup failure")
         });

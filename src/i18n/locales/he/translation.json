@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "התחלת ההכתבה מחדש",
+    "liveTranscript": "תמלול חי",
     "transcribing": "מתמלל...",
     "processing": "מעבד...",
     "loadingModel": "טוען מודל...",

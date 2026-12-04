@@ -244,6 +244,7 @@ enum Effect {
     Reset {
         binding_id: String,
         capture_generation: u64,
+        draft_revision: u64,
     },
     Start {
         binding_id: String,
@@ -258,7 +259,11 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Reset(u64),
+    /// A live reset of `capture_generation`; `draft_revision` fences the edits before it (026).
+    Reset {
+        capture_generation: u64,
+        draft_revision: u64,
+    },
     Cancel {
         recording_was_active: bool,
     },
@@ -806,9 +811,15 @@ impl TranscriptionCoordinator {
         }
     }
 
-    /// Serialize a live reset with the shortcut actions for this capture.
-    pub(crate) fn reset_dictation(&self, capture_generation: u64) {
-        if self.tx.send(Command::Reset(capture_generation)).is_err() {
+    /// Serialize a live reset with the shortcut actions for this capture. The live draft (026)
+    /// is cleared by the same effect, so a stop queued after the reset never seals the edit of
+    /// the discarded speech.
+    pub(crate) fn reset_dictation(&self, capture_generation: u64, draft_revision: u64) {
+        let command = Command::Reset {
+            capture_generation,
+            draft_revision,
+        };
+        if self.tx.send(command).is_err() {
             warn!("Could not reset dictation: shortcut coordinator is unavailable");
         }
     }
@@ -881,10 +892,14 @@ fn dispatch(
         }
         Command::Input(input) => state.on_input(input, now),
         // @spec FR-002: Preserve shortcut ownership on reset — .specs/features/025-reset-live-dictation/spec.md#fr-002
-        Command::Reset(capture_generation) => match &state.stage {
+        Command::Reset {
+            capture_generation,
+            draft_revision,
+        } => match &state.stage {
             Stage::Recording(binding_id) => Some(Effect::Reset {
                 binding_id: binding_id.clone(),
                 capture_generation,
+                draft_revision,
             }),
             Stage::Idle | Stage::Processing => None,
         },
@@ -936,9 +951,8 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         Effect::Reset {
             binding_id,
             capture_generation,
-        } => app
-            .state::<Arc<AudioRecordingManager>>()
-            .reset_recording(&binding_id, capture_generation),
+            draft_revision,
+        } => reset(app, &binding_id, capture_generation, draft_revision),
         Effect::Start {
             binding_id,
             hotkey_string,
@@ -950,6 +964,20 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
             binding_id,
             hotkey_string,
         } => stop(app, &binding_id, &hotkey_string),
+    }
+}
+
+// @spec FR-003: The reset clears the draft before any later stop — .specs/features/026-edit-live-transcript/spec.md#fr-003
+/// Execute a live reset (025). When the audio cut is accepted, the live draft (026) is cleared
+/// and fenced here, on the coordinator thread, so a stop queued behind this effect seals no
+/// edit of the discarded speech and a delayed older edit is refused.
+fn reset(app: &AppHandle, binding_id: &str, capture_generation: u64, draft_revision: u64) {
+    let recording = app.state::<Arc<AudioRecordingManager>>();
+    if !recording.reset_recording(binding_id, capture_generation) {
+        return;
+    }
+    if let Some(drafts) = app.try_state::<crate::live_draft::LiveDraftStore>() {
+        drafts.reset(capture_generation, draft_revision);
     }
 }
 
@@ -1961,6 +1989,14 @@ mod multi_shortcut_tests {
         state
     }
 
+    fn live_reset(capture_generation: u64, draft_revision: u64) -> Command {
+        Command::Reset {
+            capture_generation,
+            draft_revision,
+        }
+    }
+
+    // @spec AC-006: Reset then stop runs in order with the draft revision — .specs/features/026-edit-live-transcript/spec.md#ac-006
     #[test]
     fn reset_live_dictation_keeps_the_starting_shortcut_owner() {
         let start = Instant::now();
@@ -1971,7 +2007,7 @@ mod multi_shortcut_tests {
             dispatch(
                 &mut idle,
                 &mut gate,
-                Command::Reset(capture_generation),
+                live_reset(capture_generation, 1),
                 start
             ),
             None
@@ -1983,12 +2019,13 @@ mod multi_shortcut_tests {
             dispatch(
                 &mut state,
                 &mut gate,
-                Command::Reset(capture_generation),
+                live_reset(capture_generation, 4),
                 start + ms(100)
             ),
             Some(Effect::Reset {
                 binding_id: ACTION.to_string(),
                 capture_generation,
+                draft_revision: 4,
             })
         );
         assert_eq!(
@@ -2002,7 +2039,7 @@ mod multi_shortcut_tests {
             dispatch(
                 &mut state,
                 &mut gate,
-                Command::Reset(capture_generation),
+                live_reset(capture_generation, 5),
                 start + ms(600)
             ),
             None
