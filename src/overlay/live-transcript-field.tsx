@@ -26,11 +26,13 @@ interface LiveTranscriptFieldProps {
 
 // @spec FR-002: Editable live transcript field — .specs/features/026-edit-live-transcript/spec.md#fr-002
 /**
- * The live transcript as a native, labelled text field. It never focuses itself. Snapshots
- * that arrive while the user edits only append at the end: the value is replaced only when it
- * differs, then the user's selection, caret and scroll are restored, and nothing is applied
- * during an input method composition (it is applied when the composition ends). Its height
- * follows its content through a hidden copy of the text, so the panel's scroll region bounds it.
+ * The live transcript as a native, labelled text field. It never focuses itself. Its value is
+ * written only imperatively, including the first one, so an untouched field keeps the user's
+ * caret too. Snapshots that arrive while the user edits only append at the end: the value is
+ * replaced only when it differs, then the user's selection, caret and scroll are restored, and
+ * nothing is applied during an input method composition (it is applied when the composition
+ * ends). Its height follows its content through a hidden copy of the text, so the panel's
+ * scroll region bounds it.
  */
 export const LiveTranscriptField: React.FC<LiveTranscriptFieldProps> = ({
   snapshot,
@@ -101,7 +103,10 @@ export const LiveTranscriptField: React.FC<LiveTranscriptFieldProps> = ({
         ref={fieldRef}
         aria-label={label}
         data-testid={testId}
-        defaultValue={text}
+        // No `defaultValue`: React 18 reassigns it on every commit, and while the field is
+        // untouched the browser then replaces the value itself and resets the caret and
+        // selection (to the start) before `applyLatest` can preserve them. `applyLatest` is
+        // the only writer, from the first layout effect on.
         readOnly={!editable}
         rows={1}
         spellCheck={false}

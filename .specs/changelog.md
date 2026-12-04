@@ -5,6 +5,8 @@
 
 ---
 
+## 2026-12-04 — [Bugfix 026] The first click in the untouched live transcript keeps the caret and the selection where the user puts them while speech keeps arriving. Version 0.11.3.
+
 ## 2026-12-04 — [Bugfix 026] An edited Chinese live transcript is no longer appended again when the final text converts its script (ChatGPT's Traditional preview with Simplified output, or a local preview edited before language detection). Version 0.11.2.
 
 ## 2026-12-04 — [Bugfix 026] Text typed in the live transcript after a reset is delivered even when VAD kept no audio, with a text-only history entry. Version 0.11.1.
