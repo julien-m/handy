@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 — Bugfix: first click in the untouched transcript moved the caret to the start
+
+- **Type:** Bugfix
+- **Spec modified:** No. AC-003 already requires that snapshots never move the caret or the selection.
+- **Code modified:** `src/overlay/live-transcript-field.tsx`, `tests/edit-live-transcript.spec.ts`, version sources (0.11.3)
+- **AC impacted:** AC-003
+- **Author:** Claude Code (implementation)
+
+On macOS, the first caret placed in the streaming transcript went to its start until the user typed a character. React 18 reassigns a textarea's `defaultValue` on every commit. While the field was untouched, the browser then replaced its value itself and reset the caret and the selection before `applyLatest` could keep them, so `applyLatest` saw an equal value and restored nothing. The first keystroke made the field dirty, which hid the problem afterwards. The field no longer passes `defaultValue`: `applyLatest` writes every value, the first one included, so a click or a drag in an untouched transcript survives new previews. The native keyboard path, focus, IME handling and the look of the field are unchanged. The new Playwright scenario fails on the previous code and passes in Chromium. In the signed macOS app with ChatGPT, a first click or double-click remained in place through a new speech preview. The first typed character was inserted at the clicked position or replaced the selected word.
+
 ## 2026-12-04 — Bugfix: edited Chinese preview duplicated by the converted final text (PR #18 review)
 
 - **Type:** Bugfix

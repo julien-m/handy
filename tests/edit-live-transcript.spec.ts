@@ -224,3 +224,76 @@ test("reset discards the edited transcript", async ({ page }) => {
   });
   await expect(transcript).toHaveAttribute("readonly", "");
 });
+
+/** The viewport x where `prefix` ends on the field's first line, from its computed font. */
+const textX = (page: Page, prefix: string) =>
+  page
+    .getByRole("textbox", { name: "Live transcript" })
+    .evaluate((field: HTMLTextAreaElement, prefix) => {
+      const style = getComputedStyle(field);
+      const context = document.createElement("canvas").getContext("2d");
+      if (!context) throw new Error("No 2D canvas to measure the transcript");
+      context.font = style.font;
+      return (
+        field.getBoundingClientRect().left +
+        parseFloat(style.paddingLeft) +
+        context.measureText(prefix).width
+      );
+    }, prefix);
+
+// @spec AC-003: Snapshots never move the caret or selection, untouched field included — .specs/features/026-edit-live-transcript/spec.md#ac-003
+test("a first click and a drag in the untouched transcript survive new previews", async ({
+  page,
+}) => {
+  const captureGeneration = Date.now();
+  await openOverlay(page);
+  await emit(page, "show-overlay", "streaming");
+  await emit(page, "recording-ready", captureGeneration);
+  const transcript = page.getByRole("textbox", { name: "Live transcript" });
+  const firstPreview = "send the report";
+  await emit(page, "stream-text-event", {
+    committed: "",
+    tentative: firstPreview,
+  });
+  await expect(transcript).toHaveValue(firstPreview);
+  // Wait until the overlay has settled (entrance animation) before reading positions.
+  await transcript.click({ trial: true });
+  const box = await transcript.boundingBox();
+  if (!box) throw new Error("The live transcript has no layout box");
+  const lineY = box.y + box.height / 2;
+
+  // A native click inside the words, before any edit, places the caret there.
+  const clickedPrefix = "send th";
+  await page.mouse.click(await textX(page, clickedPrefix), lineY);
+  await expect(transcript).toBeFocused();
+  const [caret, caretEnd] = await selection(page);
+  expect(caretEnd).toBe(caret);
+  expect(caret).toBeGreaterThan(0);
+  expect(caret).toBeLessThan(firstPreview.length);
+
+  // Speech keeps arriving while the transcript is still untouched.
+  await emit(page, "stream-text-event", {
+    committed: firstPreview,
+    tentative: "to Mark",
+  });
+  await expect(transcript).toHaveValue("send the report to Mark");
+  expect(await selection(page)).toEqual([caret, caret]);
+
+  // A drag over part of the words, still untouched, is kept as previews arrive.
+  await page.mouse.move(await textX(page, "send "), lineY);
+  await page.mouse.down();
+  await page.mouse.move(await textX(page, "send the rep"), lineY);
+  await page.mouse.up();
+  const dragged = await selection(page);
+  expect(dragged[0]).toBeGreaterThan(0);
+  expect(dragged[1]).toBeGreaterThan(dragged[0]);
+  expect(dragged[1]).toBeLessThan(firstPreview.length);
+  await emit(page, "stream-text-event", {
+    committed: "send the report to Mark",
+    tentative: "tomorrow",
+  });
+  await expect(transcript).toHaveValue("send the report to Mark tomorrow");
+  expect(await selection(page)).toEqual(dragged);
+  // Placing the caret and selecting are not edits.
+  expect(await calls(page, "update_live_draft")).toEqual([]);
+});
