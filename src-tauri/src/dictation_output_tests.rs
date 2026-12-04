@@ -8,8 +8,12 @@ use std::cell::{Cell, RefCell};
 
 use super::{deliver, Delivery, OutputPorts, ProcessedTranscription};
 use crate::audio_toolkit::OutputLanguageEvidence;
-use crate::managers::transcription::post_process_transcription_text;
+use crate::live_draft::LiveDraft;
+use crate::managers::transcription::{
+    post_process_dictation_text, post_process_transcription_text,
+};
 use crate::settings::AppSettings;
+use crate::word_replacements::matcher::CompiledReplacements;
 use crate::word_replacements::{dictation::compile_for_dictation, model::ReplacementRule};
 
 /// Recorded output ports; `ai` stands for the configured LLM (None: post-processing disabled).
@@ -67,8 +71,8 @@ fn shout(text: &str) -> String {
     text.to_uppercase()
 }
 
-/// The native pipeline of one English dictation with `rules` (recognized, replacement).
-fn native(raw: &str, settings: &AppSettings, rules: &[(&str, &str)]) -> String {
+/// The compiled snapshot of `rules` (recognized, replacement).
+fn compiled(rules: &[(&str, &str)]) -> CompiledReplacements {
     let rules: Vec<ReplacementRule> = rules
         .iter()
         .enumerate()
@@ -78,9 +82,34 @@ fn native(raw: &str, settings: &AppSettings, rules: &[(&str, &str)]) -> String {
             replacement: (*replacement).into(),
         })
         .collect();
-    let english = OutputLanguageEvidence::UserSelected("en".into());
-    let matcher = compile_for_dictation(&rules);
-    post_process_transcription_text(raw.into(), settings, &matcher, false, &english, &[])
+    compile_for_dictation(&rules)
+}
+fn english() -> OutputLanguageEvidence {
+    OutputLanguageEvidence::UserSelected("en".into())
+}
+/// The native pipeline of one English dictation with `rules` (recognized, replacement).
+fn native(raw: &str, settings: &AppSettings, rules: &[(&str, &str)]) -> String {
+    let matcher = compiled(rules);
+    post_process_transcription_text(raw.into(), settings, &matcher, false, &english(), &[])
+}
+/// The same pipeline for a dictation whose live transcript was edited (026): `raw` is the
+/// engine's unprocessed final text.
+fn native_edited(
+    raw: &str,
+    draft: &LiveDraft,
+    settings: &AppSettings,
+    rules: &[(&str, &str)],
+) -> String {
+    let matcher = compiled(rules);
+    post_process_dictation_text(
+        raw.into(),
+        settings,
+        &matcher,
+        false,
+        &english(),
+        &[],
+        Some(draft),
+    )
 }
 fn run(ports: &Recorded, native: String) -> Delivery {
     tauri::async_runtime::block_on(deliver(ports, native))
@@ -207,4 +236,83 @@ fn with_smart_paragraphs_off_insertion_receives_the_final_text_unchanged() {
     let ports = Recorded::default();
     assert_eq!(run(&ports, LONG.to_owned()), Delivery::Inserted);
     assert_eq!(*ports.inserted.borrow(), [(LONG.to_owned(), 1)]);
+}
+
+fn draft(anchor: &str, text: &str) -> LiveDraft {
+    LiveDraft {
+        anchor: anchor.into(),
+        text: text.into(),
+    }
+}
+
+// @spec AC-005: The draft meets the unprocessed final text — .specs/features/026-edit-live-transcript/spec.md#ac-005
+#[test]
+fn an_edited_prefix_is_not_brought_back_by_a_replacement() {
+    // The user saw the raw preview "open cloud code" and retyped it; the replacement rewrites
+    // the final words, which must still align with what the user saw.
+    let edited = draft("open cloud code", "Open VS Code");
+    let settings = AppSettings::default();
+    let text = native_edited("open cloud code now please", &edited, &settings, &CLAUDE);
+    assert_eq!(text, "Open VS Code now please");
+    // History and insertion receive that composition.
+    let ports = Recorded::default();
+    assert_eq!(run(&ports, text), Delivery::Inserted);
+    let expected = "Open VS Code now please".to_owned();
+    assert_eq!(*ports.history.borrow(), [(expected.clone(), None)]);
+    assert_eq!(*ports.inserted.borrow(), [(expected, 1)]);
+}
+
+#[test]
+fn replacements_apply_to_the_words_dictated_after_the_edit() {
+    let edited = draft("please open", "Please, open");
+    let settings = AppSettings::default();
+    let text = native_edited("please open cloud code now", &edited, &settings, &CLAUDE);
+    assert_eq!(text, "Please, open Claude Code now");
+}
+
+#[test]
+fn filler_removal_cleans_the_new_words_and_keeps_the_draft_verbatim() {
+    let settings = AppSettings {
+        filler_word_removal_enabled: true,
+        custom_filler_words: Some(vec!["um".into()]),
+        ..Default::default()
+    };
+    // The user kept "um" in the draft on purpose; only the later "um" is removed.
+    let edited = draft("say um hello", "Say um hello");
+    let text = native_edited("say um hello um there", &edited, &settings, &[]);
+    assert_eq!(text, "Say um hello there");
+    // A word the user deleted, and the stages remove anyway, does not come back.
+    let deleted = draft("hello um", "Hi");
+    assert_eq!(native_edited("hello um", &deleted, &settings, &[]), "Hi");
+}
+
+// @spec AC-008: Draft delivered without audio — .specs/features/026-edit-live-transcript/spec.md#ac-008
+#[test]
+fn a_draft_typed_without_audio_reaches_history_and_paste_verbatim() -> Result<(), &'static str> {
+    // After a reset, VAD kept no sample and the user only typed: the stop's native text is the
+    // draft, which the output stages carry unchanged.
+    let typed = draft("", "open cloud code, um, now");
+    let text = crate::actions::draft_without_audio(Some(&typed)).ok_or("typed text is kept")?;
+    let ports = Recorded::default();
+    assert_eq!(run(&ports, text), Delivery::Inserted);
+    let expected = "open cloud code, um, now".to_owned();
+    assert_eq!(*ports.history.borrow(), [(expected.clone(), None)]);
+    assert_eq!(*ports.inserted.borrow(), [(expected, 1)]);
+    assert!(!ports.abandoned.get());
+    Ok(())
+}
+
+#[test]
+fn an_empty_or_untouched_recording_without_audio_is_still_abandoned() {
+    assert_eq!(crate::actions::draft_without_audio(None), None);
+    let emptied = draft("send the report", " \n");
+    assert_eq!(crate::actions::draft_without_audio(Some(&emptied)), None);
+}
+
+#[test]
+fn without_new_words_the_draft_is_delivered_unchanged() {
+    let edited = draft("open cloud code", "open cloud code!");
+    let settings = AppSettings::default();
+    let text = native_edited("open cloud code", &edited, &settings, &CLAUDE);
+    assert_eq!(text, "open cloud code!");
 }

@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Ricomincia la dettatura",
+    "liveTranscript": "Trascrizione in tempo reale",
     "transcribing": "Trascrizione...",
     "processing": "Elaborazione...",
     "loadingModel": "Caricamento del modello...",

@@ -1327,6 +1327,7 @@
   },
   "overlay": {
     "resetDictation": "Reinicia el dictat",
+    "liveTranscript": "Transcripció en directe",
     "transcribing": "S'està transcrivint...",
     "processing": "S'està processant...",
     "loadingModel": "S'està carregant el model...",

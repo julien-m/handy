@@ -85,11 +85,12 @@ test("reset clears live text and leaves the overlay listening", async ({
   await expect(reset).toHaveCount(0);
   await emit("recording-ready", captureGeneration);
   await expect(reset).toBeVisible();
+  const transcript = page.getByRole("textbox", { name: "Live transcript" });
   await emit("stream-text-event", { committed: "", tentative: discarded });
-  await expect(page.getByText(discarded)).toBeVisible();
+  await expect(transcript).toHaveValue(discarded);
 
   await reset.click();
-  await expect(page.getByText(discarded)).toHaveCount(0);
+  await expect(transcript).toHaveValue("");
   await expect(page.locator(".scard.open")).toBeVisible();
   await expect(reset).toBeVisible();
   await expect(cancel).toBeVisible();
@@ -98,12 +99,14 @@ test("reset clears live text and leaves the overlay listening", async ({
       page.evaluate(() => (window as TestWindow).handyOverlayTest.calls),
     )
     .toEqual([
-      { command: "reset_live_dictation", args: { captureGeneration } },
+      {
+        command: "reset_live_dictation",
+        args: { captureGeneration, draftRevision: 0 },
+      },
     ]);
 
   await emit("stream-text-event", { committed: retained, tentative: "" });
-  await expect(page.getByText(retained)).toBeVisible();
-  await expect(page.getByText(discarded)).toHaveCount(0);
+  await expect(transcript).toHaveValue(retained);
   await emit("stream-phase-event", { phase: "working", kind: "transcribing" });
   await expect(reset).toHaveCount(0);
   await expect(cancel).toBeVisible();

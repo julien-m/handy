@@ -1,0 +1,115 @@
+{
+  "tail": [
+    {
+      "name": "appended speech",
+      "anchor": "send the report to Mark",
+      "snapshot": "send the report to Mark tomorrow morning",
+      "tail": "tomorrow morning"
+    },
+    {
+      "name": "revised tentative word is consumed",
+      "anchor": "the cat sad",
+      "snapshot": "the cat sat down",
+      "tail": "down"
+    },
+    {
+      "name": "dropped tentative word does not swallow a new word",
+      "anchor": "hello um",
+      "snapshot": "hello world",
+      "tail": "world"
+    },
+    {
+      "name": "final case and punctuation differ",
+      "anchor": "hello world",
+      "snapshot": "Hello, world. How are you?",
+      "tail": "How are you?"
+    },
+    {
+      "name": "empty anchor",
+      "anchor": "",
+      "snapshot": "first words",
+      "tail": "first words"
+    },
+    {
+      "name": "nothing new",
+      "anchor": "a b c",
+      "snapshot": "a b c",
+      "tail": ""
+    },
+    {
+      "name": "tentative word replaced by new speech",
+      "anchor": "I think so yeah",
+      "snapshot": "I think so. Let's go",
+      "tail": "Let's go"
+    },
+    {
+      "name": "unspaced script",
+      "anchor": "你好世界",
+      "snapshot": "你好世界今天很好",
+      "tail": "今天很好"
+    },
+    {
+      "name": "snapshot shorter than anchor",
+      "anchor": "one two three",
+      "snapshot": "one two",
+      "tail": ""
+    }
+  ],
+  "compose": [
+    {
+      "name": "edited word then new speech",
+      "text": "send the report to Marc",
+      "anchor": "send the report to Mark",
+      "snapshot": "send the report to Mark tomorrow",
+      "expected": "send the report to Marc tomorrow"
+    },
+    {
+      "name": "deletion persists",
+      "text": "hello world",
+      "anchor": "hello um world",
+      "snapshot": "hello um world again",
+      "expected": "hello world again"
+    },
+    {
+      "name": "draft ending with a space",
+      "text": "hello ",
+      "anchor": "hello",
+      "snapshot": "hello there",
+      "expected": "hello there"
+    },
+    {
+      "name": "emptied draft keeps only new speech",
+      "text": "",
+      "anchor": "abc",
+      "snapshot": "abc def",
+      "expected": "def"
+    },
+    {
+      "name": "unspaced script join",
+      "text": "你好",
+      "anchor": "你好",
+      "snapshot": "你好世界",
+      "expected": "你好世界"
+    },
+    {
+      "name": "final punctuation of the frozen part is not appended",
+      "text": "Edited text",
+      "anchor": "edited text",
+      "snapshot": "Edited text.",
+      "expected": "Edited text"
+    },
+    {
+      "name": "typed before any speech",
+      "text": "Note:",
+      "anchor": "",
+      "snapshot": "call the bank",
+      "expected": "Note: call the bank"
+    }
+  ],
+  "snapshot": [
+    { "committed": "a", "tentative": "b", "text": "a b" },
+    { "committed": "", "tentative": "b", "text": "b" },
+    { "committed": "a", "tentative": "", "text": "a" },
+    { "committed": "", "tentative": "", "text": "" }
+  ]
+}

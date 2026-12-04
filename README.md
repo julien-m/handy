@@ -245,6 +245,10 @@ The tray menu has **Add a Replacement…** and **Add to Vocabulary…**. Each op
 
 The tray menu has a **Recent Transcripts** submenu with the 5 newest transcripts (time and the start of the text). Click one to copy its full text (the post-processed text when there is one), then paste it wherever you need, for example when an automatic paste went to the wrong place.
 
+### Correct a live transcript on macOS
+
+With the Live overlay, click the transcript to place the caret or select a word and type over it. New speech is added at the end while you edit. Finish the dictation with your usual shortcut to insert the corrected text. This works with ChatGPT and local models that show text while you speak.
+
 ### Reset a live dictation
 
 While the Live overlay is listening, click the circular arrow next to the cross to start your dictation over. Handy clears the preview and discards the audio captured so far. Keep speaking, then use your usual shortcut to finish. The cross still cancels the recording.

@@ -5,6 +5,12 @@
 
 ---
 
+## 2026-12-04 — [Bugfix 026] An edited Chinese live transcript is no longer appended again when the final text converts its script (ChatGPT's Traditional preview with Simplified output, or a local preview edited before language detection). Version 0.11.2.
+
+## 2026-12-04 — [Bugfix 026] Text typed in the live transcript after a reset is delivered even when VAD kept no audio, with a text-only history entry. Version 0.11.1.
+
+## 2026-12-04 — [Feature 026] Edit the live transcript of ChatGPT or a local live model before insertion. New speech always appends at the end, and the edited text goes through the usual output. Version 0.11.0. Read the [implementation and checks](features/026-edit-live-transcript/implementation.md).
+
 ## 2026-12-03 — [Feature 025] Reset the live transcript and its captured audio from the listening overlay while keeping the recording active. Read the [implementation and checks](features/025-reset-live-dictation/implementation.md).
 
 ## 2026-11-25 — [Bugfix 024] ChatGPT dictation can start without a local model. General settings show its language hint and hide local translation controls.

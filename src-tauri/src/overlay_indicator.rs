@@ -201,7 +201,8 @@ fn reveal_for_notice(app_handle: &AppHandle) {
     }
     let (width, height) = current_form_dimensions();
     place_overlay(app_handle, &window, width, height);
-    let _ = window.show();
+    // Never `show`, which makes a panel that can become key the keyboard target (026).
+    super::keyboard::show_without_keyboard(&window);
     reassert_after_show(app_handle, &window, width, height);
 }
 

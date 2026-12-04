@@ -2,6 +2,7 @@ use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, S
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
 use crate::destination::delivery::{insert_final_text, DictationTicket, HistoryRecord};
 use crate::dictation_output::{deliver, Delivery, OutputPorts, ProcessedTranscription};
+use crate::live_draft::{LiveDraft, LiveDraftStore};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::history_store::NewHistoryEntry;
@@ -78,6 +79,50 @@ fn should_use_streaming_overlay(style: OverlayStyle, is_streaming: bool) -> bool
     style == OverlayStyle::Live && is_streaming
 }
 
+// @spec FR-004: Deliver the edited live transcript — .specs/features/026-edit-live-transcript/spec.md#fr-004
+/// The native text of a dictation whose live transcript was edited (026). The final text
+/// (engine or local fallback) already holds the draft followed by the processed words dictated
+/// after it (`post_process_dictation_text`); an empty final text, accepted from a live engine,
+/// means no word followed the draft. When no transcription succeeded, `from_last_preview`
+/// composes the draft with the last preview the same way. Without a draft the result is
+/// unchanged. The text then goes through the usual output (AI step, history, insertion).
+fn with_live_draft<E: std::fmt::Display>(
+    result: Result<String, E>,
+    draft: Option<&LiveDraft>,
+    from_last_preview: impl FnOnce(&LiveDraft) -> String,
+) -> Result<String, E> {
+    let Some(draft) = draft else {
+        return result;
+    };
+    match result {
+        Ok(text) if text.trim().is_empty() => Ok(draft.text.clone()),
+        Ok(text) => Ok(text),
+        Err(error) => {
+            warn!("Transcription failed ({error}); delivering the edited live transcript");
+            Ok(from_last_preview(draft))
+        }
+    }
+}
+
+/// Whether an empty final stream text is the dictation's result rather than a reason to
+/// batch-transcribe the samples again: a remote engine finalizes silence successfully, and with
+/// an edited draft `finalize_stream` returns `None` for a blank local stream, so an empty text
+/// there is the draft the user emptied on purpose (026).
+fn accepts_empty_final(live_engine: bool, draft: Option<&LiveDraft>) -> bool {
+    live_engine || draft.is_some()
+}
+
+// @spec AC-008: Draft delivered without audio — .specs/features/026-edit-live-transcript/spec.md#ac-008
+/// The native text of a dictation that kept no audio sample (VAD dropped everything after a
+/// reset, the user only typed): its sealed draft when it holds text, delivered text-only through
+/// the usual output. `None` (no draft, or a blank one) keeps the abandonment of an empty
+/// recording (026).
+pub(crate) fn draft_without_audio(draft: Option<&LiveDraft>) -> Option<String> {
+    draft
+        .filter(|draft| !draft.text.trim().is_empty())
+        .map(|draft| draft.text.clone())
+}
+
 /// Real output ports of one dictation (see `dictation_output`): the AI step with the prompt
 /// frozen at the stop (005) and its overlay, the history manager and the destination insertion
 /// (006).
@@ -147,6 +192,21 @@ impl OutputPorts for AppOutputPorts {
     }
 }
 
+impl AppOutputPorts {
+    /// Run the output stages of `native`; insertion and an empty text end the indicator
+    /// themselves, a cancellation ends it here.
+    async fn deliver_native(&self, native: String) {
+        match deliver(self, native).await {
+            Delivery::Inserted | Delivery::NothingToInsert => {}
+            Delivery::Cancelled => {
+                debug!("Transcription operation cancelled during output handling");
+                utils::hide_recording_overlay(&self.app);
+                set_tray_state(&self.app, TrayIconState::Idle);
+            }
+        }
+    }
+}
+
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
@@ -158,6 +218,10 @@ impl ShortcutAction for TranscribeAction {
 
         let settings = get_settings(app);
         let live_engine = crate::transcription_engine::is_live(settings.transcription_engine);
+        // 026: no draft of an earlier dictation survives into this one.
+        if let Some(drafts) = app.try_state::<LiveDraftStore>() {
+            drafts.clear();
+        }
         let kickoff_started = Instant::now();
         // @spec FR-005: Defer loading the fallback model — .specs/features/024-transcription-engine/spec.md#fr-005
         if !live_engine {
@@ -363,8 +427,16 @@ impl ShortcutAction for TranscribeAction {
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
-        app.state::<Arc<AudioRecordingManager>>()
-            .invalidate_recording_readiness();
+        let recording = app.state::<Arc<AudioRecordingManager>>();
+        let capture_generation = recording.capture_generation();
+        recording.invalidate_recording_readiness();
+        // @spec FR-004: Seal the edited live transcript at the stop — .specs/features/026-edit-live-transcript/spec.md#fr-004
+        // The capture is no longer current, so later draft updates are refused; the keyboard
+        // goes back to the application in front before anything is inserted.
+        crate::overlay::release_keyboard(app);
+        let draft = app
+            .try_state::<LiveDraftStore>()
+            .and_then(|store| store.take_for(capture_generation));
 
         // Unregister the cancel shortcut when transcription stops
         shortcut::unregister_cancel_shortcut(app);
@@ -433,14 +505,38 @@ impl ShortcutAction for TranscribeAction {
                     return;
                 }
 
+                // The output of this dictation; `file_name` is its verified WAV, or `None`
+                // for a text-only history row.
+                let output_ports = |file_name: Option<String>| AppOutputPorts {
+                    app: ah.clone(),
+                    recording: Arc::clone(&rm),
+                    transcription: Arc::clone(&tm),
+                    history: Arc::clone(&hm),
+                    cancel_generation,
+                    frozen,
+                    use_streaming_overlay,
+                    file_name,
+                    destination_ticket,
+                };
+
                 if samples.is_empty() {
-                    debug!("Recording produced no audio samples; skipping persistence");
-                    crate::destination::delivery::abandon(&ah);
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
                     tm.cancel_stream();
-                    utils::hide_recording_overlay(&ah);
-                    set_tray_state(&ah, TrayIconState::Idle);
+                    // @spec AC-008: Draft delivered without audio — .specs/features/026-edit-live-transcript/spec.md#ac-008
+                    if let Some(text) = draft_without_audio(draft.as_ref()) {
+                        // The edited transcript is the user's own text: metadata only.
+                        debug!(
+                            "Recording produced no audio samples; delivering the edited live transcript ({} characters) without audio",
+                            text.chars().count()
+                        );
+                        output_ports(None).deliver_native(text).await;
+                    } else {
+                        debug!("Recording produced no audio samples; skipping persistence");
+                        crate::destination::delivery::abandon(&ah);
+                        utils::hide_recording_overlay(&ah);
+                        set_tray_state(&ah, TrayIconState::Idle);
+                    }
                 } else {
                     // Save WAV concurrently with transcription
                     let sample_count = samples.len();
@@ -459,10 +555,14 @@ impl ShortcutAction for TranscribeAction {
                     // One compiled matcher serves the stream finalize and its batch
                     // fallback (worker crash or empty stream) of the same audio.
                     let mut missing_local_fallback = false;
+                    // 026: with a draft, a blank local stream already returned `None`, so an
+                    // empty result is the user's intentionally emptied draft: no batch rerun.
                     let transcription_result = finalize_or_transcribe(
                         &captured_rules,
-                        live_engine,
-                        |replacements| tm.finalize_stream(replacements),
+                        accepts_empty_final(live_engine, draft.as_ref()),
+                        |replacements| {
+                            tm.finalize_stream(replacements, draft.as_ref(), live_engine)
+                        },
                         |replacements| {
                             if live_engine {
                                 if !tm.is_model_loaded() {
@@ -473,7 +573,7 @@ impl ShortcutAction for TranscribeAction {
                                 }
                                 tm.initiate_model_load();
                             }
-                            tm.transcribe_dictation(samples, replacements)
+                            tm.transcribe_dictation(samples, replacements, draft.as_ref())
                         },
                     );
 
@@ -508,35 +608,29 @@ impl ShortcutAction for TranscribeAction {
                         return;
                     }
 
+                    let transcription_result =
+                        with_live_draft(transcription_result, draft.as_ref(), |draft| {
+                            tm.edited_preview_text(draft, &captured_rules)
+                        });
                     match transcription_result {
                         Ok(transcription) => {
-                            debug!(
-                                "Transcription completed in {:?}: '{}'",
-                                transcription_time.elapsed(),
-                                utils::redact_text(&transcription)
-                            );
-                            let ports = AppOutputPorts {
-                                app: ah.clone(),
-                                recording: Arc::clone(&rm),
-                                transcription: Arc::clone(&tm),
-                                history: Arc::clone(&hm),
-                                cancel_generation,
-                                frozen,
-                                use_streaming_overlay,
-                                file_name: wav_saved.then_some(file_name),
-                                destination_ticket,
-                            };
-                            match deliver(&ports, transcription).await {
-                                // Insertion and an empty text end the indicator themselves.
-                                Delivery::Inserted | Delivery::NothingToInsert => {}
-                                Delivery::Cancelled => {
-                                    debug!(
-                                        "Transcription operation cancelled during output handling"
-                                    );
-                                    utils::hide_recording_overlay(&ah);
-                                    set_tray_state(&ah, TrayIconState::Idle);
-                                }
+                            if draft.is_some() {
+                                // The edited transcript is the user's own text: metadata only.
+                                debug!(
+                                    "Transcription completed in {:?} with an edited live transcript ({} characters)",
+                                    transcription_time.elapsed(),
+                                    transcription.chars().count()
+                                );
+                            } else {
+                                debug!(
+                                    "Transcription completed in {:?}: '{}'",
+                                    transcription_time.elapsed(),
+                                    utils::redact_text(&transcription)
+                                );
                             }
+                            output_ports(wav_saved.then_some(file_name))
+                                .deliver_native(transcription)
+                                .await;
                         }
                         Err(err) => {
                             if rm.was_cancelled_since(cancel_generation) {
@@ -664,8 +758,113 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 
 #[cfg(test)]
 mod tests {
-    use super::should_use_streaming_overlay;
+    use super::{accepts_empty_final, should_use_streaming_overlay, with_live_draft};
+    use crate::live_draft::LiveDraft;
     use crate::settings::OverlayStyle;
+    use crate::word_replacements::dictation::finalize_or_transcribe;
+    use crate::word_replacements::matcher::CompiledReplacements;
+
+    fn edited() -> LiveDraft {
+        LiveDraft {
+            anchor: "send the report to Mark".into(),
+            text: "send the report to Marc".into(),
+        }
+    }
+
+    /// The failure path of the stop: the draft composed with the last preview.
+    fn last_preview(draft: &LiveDraft) -> String {
+        crate::live_draft::compose(draft, "send the report to Mark today")
+    }
+
+    #[test]
+    fn an_unedited_dictation_delivers_the_transcription_unchanged() {
+        let result: Result<String, String> = Ok("Final text.".into());
+        assert_eq!(
+            with_live_draft(result, None, last_preview),
+            Ok("Final text.".into())
+        );
+        let empty: Result<String, String> = Ok(String::new());
+        assert_eq!(
+            with_live_draft(empty, None, last_preview),
+            Ok(String::new())
+        );
+        let failed: Result<String, String> = Err("no model".into());
+        assert_eq!(
+            with_live_draft(failed, None, last_preview),
+            Err("no model".into())
+        );
+    }
+
+    #[test]
+    fn an_edited_final_text_is_delivered_as_composed_by_the_pipeline() {
+        // `post_process_dictation_text` already composed it; it is not aligned twice.
+        let result: Result<String, String> = Ok("send the report to Marc tomorrow".into());
+        let delivered = with_live_draft(result, Some(&edited()), last_preview);
+        assert_eq!(delivered, Ok("send the report to Marc tomorrow".into()));
+    }
+
+    #[test]
+    fn an_empty_live_final_text_delivers_the_draft() {
+        let result: Result<String, String> = Ok(" ".into());
+        let delivered = with_live_draft(result, Some(&edited()), last_preview);
+        assert_eq!(delivered, Ok("send the report to Marc".into()));
+    }
+
+    /// The stop's final text: `finalized` from the stream, the batch text otherwise; returns
+    /// the delivered text and whether the batch ran.
+    fn stop_text(
+        live_engine: bool,
+        draft: Option<&LiveDraft>,
+        finalized: Option<&str>,
+    ) -> (Result<String, String>, bool) {
+        let mut batch_ran = false;
+        let result = finalize_or_transcribe(
+            &CompiledReplacements::empty(),
+            accepts_empty_final(live_engine, draft),
+            |_| Ok(finalized.map(str::to_owned)),
+            |_| {
+                batch_ran = true;
+                Ok("batch text".to_owned())
+            },
+        );
+        (with_live_draft(result, draft, last_preview), batch_ran)
+    }
+
+    #[test]
+    fn an_intentionally_emptied_local_draft_is_delivered_without_batch() {
+        let emptied = LiveDraft {
+            anchor: "send the report to Mark".into(),
+            text: String::new(),
+        };
+        let (delivered, batch_ran) = stop_text(false, Some(&emptied), Some(""));
+        assert_eq!(delivered, Ok(String::new()));
+        assert!(!batch_ran);
+    }
+
+    #[test]
+    fn a_local_stream_without_final_audio_still_falls_back_to_batch() {
+        // `finalize_stream` returns `None` for a blank local stream with a draft.
+        let (_, batch_ran) = stop_text(false, Some(&edited()), None);
+        assert!(batch_ran);
+        // Without a draft, a blank local stream keeps its batch fallback.
+        let (delivered, batch_ran) = stop_text(false, None, Some(" "));
+        assert_eq!(delivered, Ok("batch text".into()));
+        assert!(batch_ran);
+    }
+
+    #[test]
+    fn a_blank_remote_final_keeps_the_draft() {
+        let (delivered, batch_ran) = stop_text(true, Some(&edited()), Some(""));
+        assert_eq!(delivered, Ok("send the report to Marc".into()));
+        assert!(!batch_ran);
+    }
+
+    #[test]
+    fn a_failed_transcription_keeps_the_draft_and_the_last_preview() {
+        let failed: Result<String, String> = Err("local fallback unavailable".into());
+        let delivered = with_live_draft(failed, Some(&edited()), last_preview);
+        assert_eq!(delivered, Ok("send the report to Marc today".into()));
+    }
 
     #[test]
     fn live_overlay_uses_streaming_states_only_for_streaming_models() {

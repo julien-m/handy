@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Dikteyi baştan başlat",
+    "liveTranscript": "Canlı döküm",
     "transcribing": "Transkribe ediliyor...",
     "processing": "İşleniyor...",
     "loadingModel": "Model yükleniyor...",

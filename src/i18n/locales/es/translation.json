@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Reiniciar dictado",
+    "liveTranscript": "Transcripción en directo",
     "transcribing": "Transcribiendo...",
     "processing": "Procesando...",
     "loadingModel": "Cargando modelo...",

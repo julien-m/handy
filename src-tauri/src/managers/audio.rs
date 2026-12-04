@@ -840,6 +840,11 @@ impl AudioRecordingManager {
         self.capture_generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Capture generation of the recording in progress (current until stop or cancel).
+    pub fn capture_generation(&self) -> u64 {
+        self.capture_generation.load(Ordering::Acquire)
+    }
+
     pub fn is_recording_readiness_current(&self, generation: u64) -> bool {
         self.capture_generation.load(Ordering::Acquire) == generation
     }
@@ -854,7 +859,8 @@ impl AudioRecordingManager {
 
     // @spec FR-002: Cut audio within the active session — .specs/features/025-reset-live-dictation/spec.md#fr-002
     /// Discard this recording's audio prefix and reset live decoding at the same cutoff.
-    pub(crate) fn reset_recording(&self, binding_id: &str, capture_generation: u64) {
+    /// Returns whether the cut was accepted and queued for this capture.
+    pub(crate) fn reset_recording(&self, binding_id: &str, capture_generation: u64) -> bool {
         let state = priority::lock(&self.state);
         if !self.is_recording_readiness_current(capture_generation)
             || !matches!(&*state, RecordingState::Recording {
@@ -862,7 +868,7 @@ impl AudioRecordingManager {
                 allow_live_reset: true,
             } if active == binding_id)
         {
-            return;
+            return false;
         }
         let router = Arc::clone(&self.stream_router);
         let app = self.app_handle.clone();
@@ -872,6 +878,7 @@ impl AudioRecordingManager {
         if !queued {
             warn!("Could not reset dictation: microphone capture is no longer available");
         }
+        queued
     }
 
     pub fn stop_recording(&self, binding_id: &str, cancel_generation: u64) -> Option<Vec<f32>> {

@@ -24,10 +24,13 @@ use crate::utils;
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 #[cfg(target_os = "macos")]
+// The panel can become key only on request (026): it is always shown without the keyboard
+// (`keyboard::show_without_keyboard`), only becomes key "if needed" on a click, and takes the
+// keyboard when the user focuses the live transcript field.
 tauri_panel! {
     panel!(RecordingOverlayPanel {
         config: {
-            can_become_key_window: false,
+            can_become_key_window: true,
             is_floating_panel: true
         }
     })
@@ -68,6 +71,12 @@ use indicator::{place_overlay, reassert_after_show};
 mod anchor;
 use anchor::placement_monitor;
 pub use anchor::{begin_dictation_placement, hold_placement_for_destination};
+
+// Keyboard of the overlay while the user edits the live transcript (026).
+#[path = "overlay_keyboard.rs"]
+mod keyboard;
+use keyboard::show_without_keyboard;
+pub use keyboard::{release_keyboard, release_keyboard_for, take_keyboard};
 
 /// Overlay window size (logical) for a given UI state, grown to the extent the indicator asked
 /// for (prompt pill, destination badge, menus, notices).
@@ -514,7 +523,15 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
             .no_activate(true)
             .corner_radius(0.0)
             .style_mask(StyleMask::empty().borderless().nonactivating_panel())
-            .with_window(|w| w.decorations(false).transparent(true).focusable(false))
+            // accept_first_mouse: WKWebView defaults acceptsFirstMouse to false, so the
+            // first click on the inactive no-activate panel was swallowed and the live
+            // transcript field never received focus or typing. Matches the non-macOS builder.
+            .with_window(|w| {
+                w.decorations(false)
+                    .transparent(true)
+                    .focusable(false)
+                    .accept_first_mouse(true)
+            })
             .collection_behavior(
                 CollectionBehavior::new()
                     .can_join_all_spaces()
@@ -524,6 +541,9 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         {
             Ok(panel) => {
                 panel.hide();
+                if let Some(window) = app_handle.get_webview_window("recording_overlay") {
+                    keyboard::allow_keyboard_on_request(&window);
+                }
             }
             Err(e) => {
                 log::error!("Failed to create recording overlay panel: {}", e);
@@ -567,7 +587,7 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
 
         let started = std::time::Instant::now();
         place_overlay(app_handle, &overlay_window, width, height);
-        let _ = overlay_window.show();
+        show_without_keyboard(&overlay_window);
         reassert_after_show(app_handle, &overlay_window, width, height);
         log::debug!(
             "overlay '{}': placed and shown in {:?}",
@@ -685,6 +705,8 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
         // after this point invalidates the delayed hide below.
         let scheduled_at = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         SURFACE.mark_session(false, false);
+        // 026: the fade must not keep the keyboard away from the application in front.
+        release_keyboard(app_handle);
         // Emit event to trigger fade-out animation
         let _ = overlay_window.emit("hide-overlay", ());
         // Hide the window after a short delay to allow animation to complete,

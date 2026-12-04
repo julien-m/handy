@@ -39,6 +39,7 @@
 - [ ] **Settings survive another Handy version** (023) — Julien's request of 2026-11-07, after an older build erased his replacement rules: every committed settings generation is copied privately, a store rewritten by another program is restored at the next start, and a newer store is never rewritten. Native check pending. → [023-settings-backups](features/023-settings-backups/spec.md)
 - [ ] **Transcription engine selector** (024) — Julien's request of 2026-11-23: Local / API tabs in Settings › Models; ChatGPT live dictation through the Codex ChatGPT sign-in in its own module, local model as fallback and locked while an API engine is active; room for Soniox and other APIs. Claude Design mockups pending. → [024-transcription-engine](features/024-transcription-engine/spec.md)
 - [x] **Reset a live dictation** (025) — Clear the transcript and audio captured so far while the same recording continues. → [025-reset-live-dictation](features/025-reset-live-dictation/spec.md)
+- [x] **Edit the live transcript** (026): select and retype words in the macOS Live overlay before insertion while new speech appends at the end. It applies to ChatGPT and local live models. → [026-edit-live-transcript](features/026-edit-live-transcript/spec.md)
 <!-- roadmap:postmvp:end -->
 
 ## Future

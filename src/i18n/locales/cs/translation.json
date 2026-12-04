@@ -1324,6 +1324,7 @@
   },
   "overlay": {
     "resetDictation": "Začít diktování znovu",
+    "liveTranscript": "Živý přepis",
     "transcribing": "Přepisuji...",
     "processing": "Zpracovávám...",
     "loadingModel": "Načítání modelu...",

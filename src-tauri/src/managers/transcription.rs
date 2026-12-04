@@ -7,6 +7,7 @@ use crate::engine_supervisor::{
     DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
     StreamProgress, Unloading,
 };
+use crate::live_draft::LiveDraft;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{
@@ -149,6 +150,9 @@ pub struct StreamRouter {
     prefetch: Mutex<Option<prefetch::PrefetchHandle>>,
     /// True while `prefetch` holds a worker; checked first like `open`.
     prefetch_open: AtomicBool,
+    /// Text of the last preview published for the current generation, so an edited live
+    /// transcript (026) keeps its last words when no transcription succeeds. Never logged.
+    last_preview: Mutex<String>,
 }
 
 impl StreamRouter {
@@ -159,7 +163,22 @@ impl StreamRouter {
             preview_generation: AtomicU64::new(0),
             prefetch: Mutex::new(None),
             prefetch_open: AtomicBool::new(false),
+            last_preview: Mutex::new(String::new()),
         }
+    }
+
+    fn lock_last_preview(&self) -> MutexGuard<'_, String> {
+        self.last_preview
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Emit the preview of `generation` unless it was retired, and keep it as the last preview.
+    fn show_preview(&self, generation: u64, app: &AppHandle, committed: &str, tentative: &str) {
+        self.publish_preview(generation, || {
+            *self.lock_last_preview() = crate::live_draft::snapshot_text(committed, tentative);
+            emit_stream_text(app, committed, tentative);
+        });
     }
 
     fn lock_route(&self) -> MutexGuard<'_, Option<mpsc::Sender<StreamCmd>>> {
@@ -197,6 +216,7 @@ impl StreamRouter {
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         let mut route = self.lock_route();
         let generation = self.preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.lock_last_preview().clear();
         *route = Some(tx);
         self.open.store(true, Ordering::Relaxed);
         (rx, generation)
@@ -214,6 +234,7 @@ impl StreamRouter {
         if let Some(tx) = route.as_ref() {
             let _ = tx.send(StreamCmd::Reset(generation));
         }
+        self.lock_last_preview().clear();
         clear_preview();
     }
 
@@ -914,6 +935,27 @@ impl TranscriptionManager {
         self.stream_active.load(Ordering::Acquire)
     }
 
+    /// The edited live transcript (026) when no transcription succeeded: the draft, then the
+    /// words of the last live preview (empty after a reset) dictated after it, through the same
+    /// native text stages as a final text. Neither text is logged.
+    pub fn edited_preview_text(
+        &self,
+        draft: &LiveDraft,
+        replacements: &CompiledReplacements,
+    ) -> String {
+        let last_preview = self.router.lock_last_preview().clone();
+        let settings = get_settings(&self.app_handle);
+        post_process_dictation_text(
+            last_preview,
+            &settings,
+            replacements,
+            false,
+            &OutputLanguageEvidence::Unknown,
+            &[],
+            Some(draft),
+        )
+    }
+
     /// Shared handle to the stream router, used by the audio recorder to feed
     /// real-time frames without going through Tauri state on every frame.
     pub fn stream_router(&self) -> Arc<StreamRouter> {
@@ -1077,9 +1119,7 @@ impl TranscriptionManager {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative, &languages);
-                    router.publish_preview(generation, || {
-                        emit_stream_text(&app_handle, &committed, &tentative);
-                    });
+                    router.show_preview(generation, &app_handle, &committed, &tentative);
                 }
                 perf.maybe_log();
             }
@@ -1238,9 +1278,12 @@ impl TranscriptionManager {
                 }
             }
             match session.as_mut().map(|s| s.poll()) {
-                Some(Ok(Some(live))) => self.router.publish_preview(generation, || {
-                    emit_stream_text(&self.app_handle, &live.committed, &live.tentative);
-                }),
+                Some(Ok(Some(live))) => self.router.show_preview(
+                    generation,
+                    &self.app_handle,
+                    &live.committed,
+                    &live.tentative,
+                ),
                 Some(Err(e)) => self.drop_live_session(&mut session, &e),
                 Some(Ok(None)) | None => {}
             }
@@ -1285,8 +1328,18 @@ impl TranscriptionManager {
     /// cancelled. There is no timeout here: waiting behind a model load is a
     /// queue position, not a failure (#1841), and the engine bounds the
     /// finalize itself by the audio it still has to decode. `replacements` is
-    /// the rule snapshot captured when this dictation started.
-    pub fn finalize_stream(&self, replacements: &CompiledReplacements) -> Result<Option<String>> {
+    /// the rule snapshot captured when this dictation started. `draft` is the live transcript
+    /// the user edited (026): the final text keeps it and processes only the words dictated
+    /// after it. `live_engine` tells a remote session (whose blank final text is a real
+    /// result) from a local stream: with a draft, a blank local stream returns `Ok(None)` so the
+    /// batch fallback runs, a blank remote one returns the draft, and any other result is final
+    /// even when the user emptied the draft.
+    pub fn finalize_stream(
+        &self,
+        replacements: &CompiledReplacements,
+        draft: Option<&LiveDraft>,
+        live_engine: bool,
+    ) -> Result<Option<String>> {
         let Some(tx) = self.router.take() else {
             return Ok(None);
         };
@@ -1300,16 +1353,30 @@ impl TranscriptionManager {
             Ok(Err(e)) => return Err(e.into()),
         };
 
+        if finalized.text.trim().is_empty() {
+            if let Some(draft) = draft {
+                // 026: a blank local stream lost the final audio, so the batch fallback still
+                // runs over the samples (`None`); a remote engine finalized with no word after
+                // the draft, so the user's draft is the text.
+                if !live_engine {
+                    return Ok(None);
+                }
+                self.maybe_unload_immediately("streaming transcription");
+                return Ok(Some(draft.text.clone()));
+            }
+        }
+
         let settings = get_settings(&self.app_handle);
         // Streaming models do not receive a decode prompt, so custom words
         // always go through the shared fuzzy post-correction path.
-        let filtered = post_process_transcription_text(
+        let filtered = post_process_dictation_text(
             finalized.text,
             &settings,
             replacements,
             false,
             &finalized.output_language,
             &finalized.supported_languages,
+            draft,
         );
 
         self.maybe_unload_immediately("streaming transcription");
@@ -1392,16 +1459,18 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         replacements: &CompiledReplacements,
     ) -> Result<String> {
-        self.transcribe_with(audio, replacements, None)
+        self.transcribe_with(audio, replacements, None, None)
     }
 
     // @spec FR-002: The stop reuses the pieces of its recording — .specs/features/022-transcribe-while-recording/spec.md#fr-002
     /// Transcribe the dictation just recorded, reusing the pieces its prefetch
-    /// worker transcribed while it was recorded.
+    /// worker transcribed while it was recorded. `draft` is the edited live transcript (026),
+    /// kept in front of the words dictated after it, as in [`Self::finalize_stream`].
     pub fn transcribe_dictation(
         &self,
         audio: Vec<f32>,
         replacements: &CompiledReplacements,
+        draft: Option<&LiveDraft>,
     ) -> Result<String> {
         let prefetched = self
             .router
@@ -1415,7 +1484,7 @@ impl TranscriptionManager {
         {
             return Err(EngineError::Cancelled.into());
         }
-        self.transcribe_with(audio, replacements, prefetched)
+        self.transcribe_with(audio, replacements, prefetched, draft)
     }
 
     fn transcribe_with(
@@ -1423,6 +1492,7 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         replacements: &CompiledReplacements,
         prefetched: Option<prefetch::Prefetched>,
+        draft: Option<&LiveDraft>,
     ) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1504,13 +1574,14 @@ impl TranscriptionManager {
         // Approximate correction applies to a non-empty vocabulary unless at least one term
         // reached the engine as recognition context (feature 003, AC-005).
         let post_started = Instant::now();
-        let filtered_result = post_process_transcription_text(
+        let filtered_result = post_process_dictation_text(
             run.text,
             &settings,
             replacements,
             run.context_applied,
             &output_language,
             &run.languages,
+            draft,
         );
 
         debug!("Stop timing: post-processing {:?}", post_started.elapsed());
@@ -1535,6 +1606,8 @@ impl TranscriptionManager {
 
         if final_result.is_empty() {
             info!("Transcription result is empty");
+        } else if draft.is_some() {
+            info!("Transcription result includes a live edit");
         } else {
             info!(
                 "Transcription result: {}",
@@ -2174,6 +2247,7 @@ fn transcribe_cpp_run_plan(
 /// model's unknown token, language evidence, Chinese script, word replacements, approximate
 /// correction outside replaced spans, filler removal and normalization (a panic keeps the text
 /// unchanged).
+#[cfg(test)]
 pub(crate) fn post_process_transcription_text(
     raw: String,
     settings: &AppSettings,
@@ -2182,56 +2256,132 @@ pub(crate) fn post_process_transcription_text(
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
+    post_process_dictation_text(
+        raw,
+        settings,
+        replacements,
+        context_applied,
+        output_language,
+        supported_languages,
+        None,
+    )
+}
+
+// @spec FR-004: The edited draft meets the unprocessed final text — .specs/features/026-edit-live-transcript/spec.md#fr-004
+/// Native final-text stages (quotes written as the model's unknown token, language evidence,
+/// Chinese script, word replacements, approximate correction outside replaced spans, filler
+/// removal and normalization) for a dictation whose live transcript may have been edited (026). With a draft, the text is aligned with the draft's anchor right after the
+/// script stage, so a word the later stages rewrite or remove is never taken for new speech. The
+/// anchor is also tried in the final text's script, and the closer of the two is kept: a live
+/// engine's preview and a local preview before language detection are shown unconverted, while
+/// a converted one must not be converted twice. Only the words dictated after the
+/// anchor go through replacements, correction, filler removal and normalization, and the draft text
+/// is kept verbatim in front of them. Language evidence still reads the whole text. A panic
+/// delivers the draft followed by the unprocessed new words.
+pub(crate) fn post_process_dictation_text(
+    raw: String,
+    settings: &AppSettings,
+    replacements: &CompiledReplacements,
+    context_applied: bool,
+    output_language: &OutputLanguageEvidence,
+    supported_languages: &[String],
+    draft: Option<&crate::live_draft::LiveDraft>,
+) -> String {
+    let fallback = match draft {
+        Some(draft) => crate::live_draft::compose(draft, &raw),
+        None => raw.clone(),
+    };
     let converts_script = settings.chinese_script != ChineseScript::AsTranscribed;
-    fail_open_text_transform(raw, |raw| {
+    fail_open_or(fallback, || {
         // Quotes the model wrote as its unknown token (Canary), before any stage reads the text.
         let raw = crate::unknown_token::restore_quotes(&raw);
-        // Last-resort language evidence: confidence-gated detection from the
-        // transcribed text itself, constrained to the model's languages. Only
-        // consulted when it can change the outcome (built-in gated fillers or
-        // Chinese script conversion).
-        let output_language = match output_language {
-            OutputLanguageEvidence::Unknown
-                if converts_script
-                    || (settings.filler_word_removal_enabled
-                        && settings.custom_filler_words.is_none()) =>
-            {
-                match detect_output_language(&raw, supported_languages) {
-                    Some(language) => {
-                        debug!("Text-based language detection resolved '{}'", language);
-                        OutputLanguageEvidence::TextDetected(language)
-                    }
-                    None => OutputLanguageEvidence::Unknown,
-                }
-            }
-            other => other.clone(),
-        };
+        let output_language = resolve_output_language(
+            &raw,
+            settings,
+            converts_script,
+            output_language,
+            supported_languages,
+        );
 
         // Convert the script before custom words so they match in the script
         // the user writes in. Only output known to be Chinese is touched, so
         // e.g. Japanese kanji are never rewritten.
         let variety = output_language
             .language()
-            .and_then(ChineseVariety::from_language);
+            .and_then(ChineseVariety::from_language)
+            .filter(|_| converts_script);
         let raw = match variety {
-            Some(variety) if converts_script => {
-                convert_chinese_script(&raw, variety, settings.chinese_script)
-            }
-            _ => raw,
+            Some(variety) => convert_chinese_script(&raw, variety, settings.chinese_script),
+            None => raw,
         };
 
-        // @spec FR-004: Correction only when no context was sent — .specs/features/003-recognition-vocabulary/spec.md#fr-004
-        let corrected = replace_then_correct(&raw, settings, replacements, context_applied);
+        let finish = |text: &str| {
+            // @spec FR-004: Correction only when no context was sent — .specs/features/003-recognition-vocabulary/spec.md#fr-004
+            let corrected = replace_then_correct(text, settings, replacements, context_applied);
 
-        let without_fillers = remove_filler_words(
-            &corrected,
-            &output_language,
-            &settings.custom_filler_words,
-            settings.filler_word_removal_enabled,
-        );
+            let without_fillers = remove_filler_words(
+                &corrected,
+                &output_language,
+                &settings.custom_filler_words,
+                settings.filler_word_removal_enabled,
+            );
 
-        normalize_transcription_output(&without_fillers)
+            normalize_transcription_output(&without_fillers)
+        };
+        compose_dictation(draft, variety, settings.chinese_script, &raw, finish)
     })
+}
+
+// @spec FR-004: The anchor is aligned in the final text's script — .specs/features/026-edit-live-transcript/spec.md#fr-004
+/// The final text `raw` (script already converted when `variety` is set) passed through `finish`,
+/// or composed with the edited `draft`. The anchor is the preview the user saw: raw from a live
+/// engine or from a local preview still detecting its language, already converted otherwise. It
+/// is aligned as shown or converted like the final text, whichever matches better; the draft
+/// text stays verbatim.
+fn compose_dictation(
+    draft: Option<&crate::live_draft::LiveDraft>,
+    variety: Option<ChineseVariety>,
+    script: ChineseScript,
+    raw: &str,
+    finish: impl FnOnce(&str) -> String,
+) -> String {
+    match (draft, variety) {
+        (Some(draft), Some(variety)) => {
+            let converted = convert_chinese_script(&draft.anchor, variety, script);
+            crate::live_draft::compose_in_script(draft, &converted, raw, finish)
+        }
+        (Some(draft), None) => crate::live_draft::compose_with(draft, raw, finish),
+        (None, _) => finish(raw),
+    }
+}
+
+/// Last-resort language evidence: confidence-gated detection from the
+/// transcribed text itself, constrained to the model's languages. Only
+/// consulted when it can change the outcome (built-in gated fillers or
+/// Chinese script conversion).
+fn resolve_output_language(
+    raw: &str,
+    settings: &AppSettings,
+    converts_script: bool,
+    output_language: &OutputLanguageEvidence,
+    supported_languages: &[String],
+) -> OutputLanguageEvidence {
+    match output_language {
+        OutputLanguageEvidence::Unknown
+            if converts_script
+                || (settings.filler_word_removal_enabled
+                    && settings.custom_filler_words.is_none()) =>
+        {
+            match detect_output_language(raw, supported_languages) {
+                Some(language) => {
+                    debug!("Text-based language detection resolved '{}'", language);
+                    OutputLanguageEvidence::TextDetected(language)
+                }
+                None => OutputLanguageEvidence::Unknown,
+            }
+        }
+        other => other.clone(),
+    }
 }
 
 // @spec AC-007: Replacement pipeline position — .specs/features/002-word-replacements/spec.md#ac-007
@@ -2317,14 +2467,11 @@ impl PreviewScript {
 }
 
 /// Optional text cleanup must never discard a successful model result. The
-/// transform is pure and owns its input, so recovering the untouched text is
-/// safe even if a bug in custom-word or filler filtering unwinds.
-fn fail_open_text_transform<F>(raw: String, transform: F) -> String
-where
-    F: FnOnce(String) -> String,
-{
-    let fallback = raw.clone();
-    match catch_unwind(AssertUnwindSafe(|| transform(raw))) {
+/// transform is pure, so returning `fallback` (the untouched text, or the edited
+/// draft with the unprocessed new words) is safe even if a bug in custom-word or
+/// filler filtering unwinds.
+fn fail_open_or(fallback: String, transform: impl FnOnce() -> String) -> String {
+    match catch_unwind(AssertUnwindSafe(transform)) {
         Ok(processed) => processed,
         Err(payload) => {
             error!(
@@ -2755,7 +2902,7 @@ mod tests {
     #[test]
     fn optional_text_transform_falls_back_to_raw_text_after_panic() {
         let raw = "原始轉錄。".to_string();
-        let result = fail_open_text_transform(raw.clone(), |_| {
+        let result = fail_open_or(raw.clone(), || {
             // livespec-justify rust.no_panic: exercise recovery when a test-only transform unwinds.
             panic!("simulated optional cleanup failure")
         });
@@ -3150,5 +3297,198 @@ mod tests {
             &languages(&["en"]),
         );
         assert_eq!(result, "use Acme today");
+    }
+
+    fn edited(anchor: &str, text: &str) -> LiveDraft {
+        LiveDraft {
+            anchor: anchor.into(),
+            text: text.into(),
+        }
+    }
+
+    fn chinese_settings(selected_language: &str, chinese_script: ChineseScript) -> AppSettings {
+        AppSettings {
+            selected_language: selected_language.into(),
+            chinese_script,
+            filler_word_removal_enabled: false,
+            ..Default::default()
+        }
+    }
+
+    /// The final text of a live engine dictation, composed as `finish_live_session` and
+    /// `finalize_stream` do it: the language evidence comes from the selected language.
+    fn live_engine_final(raw: &str, settings: &AppSettings, draft: Option<&LiveDraft>) -> String {
+        let language = live_engine_language(&settings.selected_language);
+        let evidence = resolve_output_language_evidence(settings, language.as_deref(), &[], false);
+        post_process_dictation_text(
+            raw.into(),
+            settings,
+            &replacement_rules(&[]),
+            false,
+            &evidence,
+            &[],
+            draft,
+        )
+    }
+
+    // @spec AC-005: The draft meets the final text in its script — .specs/features/026-edit-live-transcript/spec.md#ac-005
+    #[test]
+    fn edited_traditional_live_preview_is_not_duplicated_by_the_simplified_final() {
+        // ChatGPT previews 國際 unconverted; the user edits it; the final converts to 国际.
+        let draft = edited("國際", "國際會議");
+        for selected in ["zh-Hans", "zh", "auto"] {
+            let settings = chinese_settings(selected, ChineseScript::Simplified);
+            assert_eq!(
+                live_engine_final("國際", &settings, Some(&draft)),
+                "國際會議",
+                "selected language {selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn edited_live_preview_gets_only_new_speech_in_the_target_script() {
+        let settings = chinese_settings("zh-Hans", ChineseScript::Simplified);
+        let draft = edited("國際", "國際會議");
+        assert_eq!(
+            live_engine_final("國際開始了", &settings, Some(&draft)),
+            "國際會議开始了"
+        );
+        // A phrase inside the anchor is converted with the same table as the final text.
+        let draft = edited("我的軟體", "我的軟體工具");
+        assert_eq!(
+            live_engine_final("我的軟體很好用", &settings, Some(&draft)),
+            "我的軟體工具很好用"
+        );
+        // An untouched dictation keeps the plain conversion.
+        assert_eq!(live_engine_final("國際會議", &settings, None), "国际会议");
+    }
+
+    /// The final text of a local dictation whose preview went through `PreviewScript` (known
+    /// language when `evidence` is given at the start, detection otherwise).
+    fn local_final(
+        settings: &AppSettings,
+        preview_evidence: &OutputLanguageEvidence,
+        preview: &str,
+        edit: impl FnOnce(&str) -> String,
+        raw_final: &str,
+        final_evidence: &OutputLanguageEvidence,
+    ) -> String {
+        let mut script = PreviewScript::new(settings.chinese_script, preview_evidence);
+        let (committed, tentative) = script.convert(preview, "", &[]);
+        let anchor = crate::live_draft::snapshot_text(&committed, &tentative);
+        let draft = edited(&anchor, &edit(&anchor));
+        post_process_dictation_text(
+            raw_final.into(),
+            settings,
+            &replacement_rules(&[]),
+            false,
+            final_evidence,
+            &[],
+            Some(&draft),
+        )
+    }
+
+    fn append(suffix: &'static str) -> impl FnOnce(&str) -> String {
+        move |anchor| format!("{anchor}{suffix}")
+    }
+
+    #[test]
+    fn taipei_local_preview_aligns_whether_it_was_converted_or_not() {
+        let taipei = chinese_settings("zh-Hant", ChineseScript::Traditional);
+        let mandarin = OutputLanguageEvidence::UserSelected("zh".into());
+        // Known language: the preview was converted once, like the final text.
+        let text = local_final(
+            &taipei,
+            &mandarin,
+            "台北的会议",
+            append("室"),
+            "台北的会议很长",
+            &mandarin,
+        );
+        assert!(text.ends_with("室很長"), "{text}");
+        assert_eq!(text.matches('議').count(), 1, "{text}");
+
+        // Auto-detect: too short to detect, the preview stayed raw; the final detects Chinese.
+        let detected = OutputLanguageEvidence::ModelDetected("zh".into());
+        let unknown = OutputLanguageEvidence::Unknown;
+        let text = local_final(&taipei, &unknown, "国际", append("会议"), "国际", &detected);
+        assert_eq!(text, "国际会议");
+        let text = local_final(
+            &taipei,
+            &unknown,
+            "国际",
+            append("会议"),
+            "国际开始",
+            &detected,
+        );
+        assert_eq!(text, "国际会议開始");
+    }
+
+    #[test]
+    fn converted_local_preview_is_not_converted_a_second_time() {
+        let mandarin = OutputLanguageEvidence::UserSelected("zh".into());
+        // Taiwan Traditional converts 万里 to 萬里, then 萬里 to 萬裡, and 一出来 to 一出來, then
+        // 一出來 to 一齣來: the displayed anchor already matches the final text.
+        let taipei = chinese_settings("zh-Hant", ChineseScript::Traditional);
+        let text = local_final(&taipei, &mandarin, "万里", append("路"), "万里", &mandarin);
+        assert_eq!(text, "萬里路");
+        let text = local_final(
+            &taipei,
+            &mandarin,
+            "一出来",
+            append("了"),
+            "一出来",
+            &mandarin,
+        );
+        assert_eq!(text, "一出來了");
+        // Simplified converts 乾清宮 to 乾清宫, then 乾清宫 to 干清宫.
+        let simplified = chinese_settings("zh-Hans", ChineseScript::Simplified);
+        let text = local_final(
+            &simplified,
+            &mandarin,
+            "乾清宮",
+            append("門"),
+            "乾清宮",
+            &mandarin,
+        );
+        assert_eq!(text, "乾清宫門");
+    }
+
+    #[test]
+    fn revised_final_aligns_with_the_displayed_anchor_when_it_is_closer() {
+        // The model revised 黃河 into 長河: the displayed 黃河萬里 costs one replaced token, its
+        // second conversion 黃河萬裡 two, which would bring 里 back as new speech.
+        let taipei = chinese_settings("zh-Hant", ChineseScript::Traditional);
+        let mandarin = OutputLanguageEvidence::UserSelected("zh".into());
+        let draft = edited("黃河萬里", "黃河萬里");
+        let text = post_process_dictation_text(
+            "长河万里".into(),
+            &taipei,
+            &replacement_rules(&[]),
+            false,
+            &mandarin,
+            &[],
+            Some(&draft),
+        );
+        assert_eq!(text, "黃河萬里");
+    }
+
+    #[test]
+    fn non_chinese_or_unconverted_drafts_keep_their_alignment() {
+        // Japanese kanji are never converted, in the anchor or the final text.
+        let japanese = chinese_settings("ja", ChineseScript::Simplified);
+        let draft = edited("國際", "國際会議");
+        assert_eq!(
+            live_engine_final("國際", &japanese, Some(&draft)),
+            "國際会議"
+        );
+        // Without a script conversion the raw anchor aligns with the raw final text.
+        let as_transcribed = chinese_settings("zh", ChineseScript::AsTranscribed);
+        let draft = edited("國際", "國際會議");
+        assert_eq!(
+            live_engine_final("國際軟體", &as_transcribed, Some(&draft)),
+            "國際會議軟體"
+        );
     }
 }

@@ -907,9 +907,30 @@ async cancelOperation() : Promise<void> {
 },
 /**
  * Request a fresh transcript while the coordinator keeps the recording active.
+ * `draft_revision` is the overlay's live draft revision at the click (026): the same
+ * serialized reset clears the draft and refuses every older edit, before any later stop.
  */
-async resetLiveDictation(captureGeneration: number) : Promise<void> {
-    await TAURI_INVOKE("reset_live_dictation", { captureGeneration });
+async resetLiveDictation(captureGeneration: number, draftRevision: number) : Promise<void> {
+    await TAURI_INVOKE("reset_live_dictation", { captureGeneration, draftRevision });
+},
+/**
+ * Record the live transcript the user edited (`None`: the edit was undone) for the capture in
+ * progress. `revision` increases with every update of that capture; an older or late update is
+ * ignored. The text is never logged.
+ */
+async updateLiveDraft(captureGeneration: number, revision: number, draft: LiveDraft | null) : Promise<void> {
+    await TAURI_INVOKE("update_live_draft", { captureGeneration, revision, draft });
+},
+/**
+ * Give the overlay the keyboard while the user edits its transcript field (`true`, only while
+ * `capture_generation` is the recording in progress, checked again on the main thread), or
+ * hand it back to the application in front (`false`, with the same main-thread check). A
+ * request of a retired capture does nothing either way: the stop, the cancellation and the
+ * hide already released the keyboard, and a newer capture keeps it. Only macOS can type in
+ * the overlay without activating Handy; elsewhere this does nothing.
+ */
+async setOverlayKeyboard(captureGeneration: number, wanted: boolean) : Promise<void> {
+    await TAURI_INVOKE("set_overlay_keyboard", { captureGeneration, wanted });
 },
 /**
  * Current session snapshot, if a dictation has started.
@@ -2479,6 +2500,10 @@ starter: boolean;
  * Why the prompt cannot be used until edited; empty for a valid prompt.
  */
 issues: PromptIssue[] }) & { shortcuts: string[]; readiness: Readiness }
+/**
+ * Text the user edited in the live overlay, with the snapshot its words came from.
+ */
+export type LiveDraft = { anchor: string; text: string }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
 /**
  * Answer of a menu request: the menu, or why it is refused (a typed value, not an error, so
