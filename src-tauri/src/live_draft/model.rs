@@ -3,6 +3,7 @@
 //! Mirror of `src/overlay/live-draft-model.ts`; both run `src/overlay/live-draft-cases.json`.
 //! A draft freezes every word of the snapshot it was edited from (`anchor`); a later snapshot
 //! or the final text only contributes the tokens after the part aligned with that anchor.
+//! The script-aware choice of anchor ([`new_tail_in_script`]) serves only the native final text.
 // @spec FR-001: Shared live draft reconciliation — .specs/features/026-edit-live-transcript/spec.md#fr-001
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -114,8 +115,15 @@ fn replacement_cost(left: &str, right: &str) -> usize {
     }
 }
 
-/// Number of snapshot tokens aligned with the whole anchor (the rest is new speech).
-fn consumed_tokens(anchor: &[&str], snapshot: &[&str]) -> usize {
+/// How the whole anchor aligns with a prefix of the snapshot.
+struct Alignment {
+    /// Snapshot tokens aligned with the anchor (the rest is new speech).
+    consumed: usize,
+    /// Minimal edit cost of that alignment; `None` when the bounded heuristic skipped it.
+    cost: Option<usize>,
+}
+
+fn align(anchor: &[&str], snapshot: &[&str]) -> Alignment {
     let prefix = anchor
         .iter()
         .zip(snapshot)
@@ -124,10 +132,16 @@ fn consumed_tokens(anchor: &[&str], snapshot: &[&str]) -> usize {
     let rows = anchor.len() - prefix;
     let columns = snapshot.len() - prefix;
     if rows == 0 {
-        return prefix;
+        return Alignment {
+            consumed: prefix,
+            cost: Some(0),
+        };
     }
     if rows.saturating_mul(columns) > MAX_ALIGNMENT_CELLS {
-        return prefix + rows.min(columns);
+        return Alignment {
+            consumed: prefix + rows.min(columns),
+            cost: None,
+        };
     }
     let mut previous: Vec<usize> = (0..=columns).collect();
     for i in 1..=rows {
@@ -147,20 +161,57 @@ fn consumed_tokens(anchor: &[&str], snapshot: &[&str]) -> usize {
             best = j;
         }
     }
-    prefix + best
+    Alignment {
+        consumed: prefix + best,
+        cost: Some(previous[best]),
+    }
+}
+
+fn token_keys(tokens: &[Token]) -> Vec<&str> {
+    tokens.iter().map(|t| t.key.as_str()).collect()
+}
+
+/// The words of `snapshot` after `consumed` aligned tokens.
+fn tail_after<'a>(snapshot: &'a str, snapshot_tokens: &[Token], consumed: usize) -> &'a str {
+    match snapshot_tokens.get(consumed) {
+        Some(token) => snapshot[token.start..].trim(),
+        None => "",
+    }
 }
 
 /// The words of `snapshot` dictated after the part already covered by `anchor`.
 pub fn new_tail<'a>(anchor: &str, snapshot: &'a str) -> &'a str {
     let anchor_tokens = tokenize(anchor);
     let snapshot_tokens = tokenize(snapshot);
-    let anchor_keys: Vec<&str> = anchor_tokens.iter().map(|t| t.key.as_str()).collect();
-    let snapshot_keys: Vec<&str> = snapshot_tokens.iter().map(|t| t.key.as_str()).collect();
-    let consumed = consumed_tokens(&anchor_keys, &snapshot_keys);
-    match snapshot_tokens.get(consumed) {
-        Some(token) => snapshot[token.start..].trim(),
-        None => "",
+    let consumed = align(&token_keys(&anchor_tokens), &token_keys(&snapshot_tokens)).consumed;
+    tail_after(snapshot, &snapshot_tokens, consumed)
+}
+
+// @spec FR-004: The anchor is aligned in the final text's script — .specs/features/026-edit-live-transcript/spec.md#fr-004
+/// The words of `snapshot` after the part covered by the anchor the user saw (`displayed`) or
+/// by the same anchor written in the snapshot's script (`converted`), whichever aligns at the
+/// lower cost; the displayed one on a tie. Script conversion is not idempotent (萬里 becomes 萬裡
+/// when converted twice), so an already converted anchor is never forced through it again, and
+/// an unconverted one (a live engine's preview) still meets a converted final text. When the
+/// bounded heuristic skips a cost, the converted anchor wins only with an exact match.
+pub fn new_tail_in_script<'a>(displayed: &str, converted: &str, snapshot: &'a str) -> &'a str {
+    let snapshot_tokens = tokenize(snapshot);
+    let snapshot_keys = token_keys(&snapshot_tokens);
+    let original = align(&token_keys(&tokenize(displayed)), &snapshot_keys);
+    if original.cost == Some(0) || displayed == converted {
+        return tail_after(snapshot, &snapshot_tokens, original.consumed);
     }
+    let alternative = align(&token_keys(&tokenize(converted)), &snapshot_keys);
+    let use_converted = match (original.cost, alternative.cost) {
+        (Some(original_cost), Some(converted_cost)) => converted_cost < original_cost,
+        (_, converted_cost) => converted_cost == Some(0),
+    };
+    let consumed = if use_converted {
+        alternative.consumed
+    } else {
+        original.consumed
+    };
+    tail_after(snapshot, &snapshot_tokens, consumed)
 }
 
 /// Append `tail` to `text`: one space between words, none for unspaced scripts.
@@ -195,7 +246,26 @@ pub fn compose_with(
     snapshot: &str,
     process: impl FnOnce(&str) -> String,
 ) -> String {
-    let tail = new_tail(&draft.anchor, snapshot);
+    compose_tail(draft, new_tail(&draft.anchor, snapshot), process)
+}
+
+/// [`compose_with`] for a final text whose Chinese script was converted: the tail follows the
+/// anchor chosen by [`new_tail_in_script`], `converted_anchor` being the draft's anchor
+/// converted like the final text.
+pub fn compose_in_script(
+    draft: &LiveDraft,
+    converted_anchor: &str,
+    snapshot: &str,
+    process: impl FnOnce(&str) -> String,
+) -> String {
+    compose_tail(
+        draft,
+        new_tail_in_script(&draft.anchor, converted_anchor, snapshot),
+        process,
+    )
+}
+
+fn compose_tail(draft: &LiveDraft, tail: &str, process: impl FnOnce(&str) -> String) -> String {
     if tail.is_empty() {
         return draft.text.clone();
     }

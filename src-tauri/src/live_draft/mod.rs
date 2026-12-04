@@ -9,7 +9,7 @@
 //! [`LiveDraftStore::take_for`]. The draft is never logged.
 mod model;
 
-pub use model::{compose, compose_with, snapshot_text, LiveDraft};
+pub use model::{compose, compose_in_script, compose_with, snapshot_text, LiveDraft};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 — Bugfix: edited Chinese preview duplicated by the converted final text (PR #18 review)
+
+- **Type:** Bugfix
+- **Spec modified:** Yes. The text ownership, AC-005, an edge case and a QE row are updated.
+- **Code modified:** `src-tauri/src/managers/transcription.rs`, `src-tauri/src/live_draft/{mod.rs,model.rs,model_tests.rs}`, version sources (0.11.2)
+- **AC impacted:** AC-005
+- **Author:** Claude Code (implementation)
+
+ChatGPT's live preview is never script-converted, and a local preview stays raw until its language is detected. The final text was converted (for example `國際` to `国际`) before it was aligned with the raw anchor, so the covered speech was appended again after the user's edit. `post_process_dictation_text` now also converts the anchor with the final text's variety and script, and `live_draft::compose_in_script` keeps whichever anchor, displayed or converted, has the lower native alignment cost (the displayed one on a tie, and the converted one past the alignment bound only on an exact match). OpenCC is not idempotent, so an anchor the local preview already converted is never converted a second time. The user's text stays verbatim, and the tail is still cut from the whole converted text, so phrase rules apply. Untouched and non-Chinese dictations keep their previous behavior.
+
 ## 2026-12-04 — Bugfix: typed draft kept when the stop has no audio (PR #18 review)
 
 - **Type:** Bugfix

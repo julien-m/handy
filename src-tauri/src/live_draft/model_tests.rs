@@ -1,5 +1,5 @@
 //! Runs the cases shared with the overlay's TypeScript model.
-use super::{compose, new_tail, snapshot_text, LiveDraft};
+use super::{compose, new_tail, new_tail_in_script, snapshot_text, LiveDraft};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -87,4 +87,33 @@ fn a_long_unmatched_suffix_is_bounded() {
         .join(" ");
     // 300 × 400 cells exceed the cap: the first 300 tokens count as covered.
     assert!(new_tail(&anchor, &snapshot).starts_with("b300 "));
+}
+
+fn words(prefix: &str, count: usize) -> String {
+    (0..count)
+        .map(|i| format!("{prefix}{i}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_closer_script_anchor_wins_and_the_displayed_one_on_a_tie() {
+    // Exact displayed match: kept even though the converted anchor differs.
+    assert_eq!(new_tail_in_script("萬里", "萬裡", "萬里長城"), "長城");
+    // Only the converted anchor matches the converted final text.
+    assert_eq!(new_tail_in_script("國際", "国际", "国际会议"), "会议");
+    // Equal costs (one token each) keep the displayed anchor and its shorter coverage.
+    assert_eq!(new_tail_in_script("a q", "a b q", "a b c"), "b c");
+    assert_eq!(new_tail_in_script("a b q", "a q", "a b c"), "c");
+}
+
+#[test]
+fn a_bounded_alignment_takes_the_converted_anchor_only_on_an_exact_match() {
+    let displayed = words("a", 250);
+    let snapshot = format!("{} {}", words("b", 300), words("c", 100));
+    // Neither cost is computed: the converted anchor wins only because it matches exactly.
+    assert!(new_tail_in_script(&displayed, &words("b", 300), &snapshot).starts_with("c0 "));
+    // A near match of the converted anchor keeps the displayed one (its 250 tokens covered).
+    let near = format!("x {}", words("b", 299));
+    assert!(new_tail_in_script(&displayed, &near, &snapshot).starts_with("b250 "));
 }

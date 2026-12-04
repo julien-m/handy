@@ -2271,9 +2271,11 @@ pub(crate) fn post_process_transcription_text(
 /// Native final-text stages (quotes written as the model's unknown token, language evidence,
 /// Chinese script, word replacements, approximate correction outside replaced spans, filler
 /// removal and normalization) for a dictation whose live transcript may have been edited (026). With a draft, the text is aligned with the draft's anchor right after the
-/// script stage (the only stage the live preview also applies), so a word the later stages
-/// rewrite or remove is never taken for new speech; only the words dictated after the anchor
-/// go through replacements, correction, filler removal and normalization, and the draft text
+/// script stage, so a word the later stages rewrite or remove is never taken for new speech. The
+/// anchor is also tried in the final text's script, and the closer of the two is kept: a live
+/// engine's preview and a local preview before language detection are shown unconverted, while
+/// a converted one must not be converted twice. Only the words dictated after the
+/// anchor go through replacements, correction, filler removal and normalization, and the draft text
 /// is kept verbatim in front of them. Language evidence still reads the whole text. A panic
 /// delivers the draft followed by the unprocessed new words.
 pub(crate) fn post_process_dictation_text(
@@ -2306,12 +2308,11 @@ pub(crate) fn post_process_dictation_text(
         // e.g. Japanese kanji are never rewritten.
         let variety = output_language
             .language()
-            .and_then(ChineseVariety::from_language);
+            .and_then(ChineseVariety::from_language)
+            .filter(|_| converts_script);
         let raw = match variety {
-            Some(variety) if converts_script => {
-                convert_chinese_script(&raw, variety, settings.chinese_script)
-            }
-            _ => raw,
+            Some(variety) => convert_chinese_script(&raw, variety, settings.chinese_script),
+            None => raw,
         };
 
         let finish = |text: &str| {
@@ -2327,11 +2328,31 @@ pub(crate) fn post_process_dictation_text(
 
             normalize_transcription_output(&without_fillers)
         };
-        match draft {
-            Some(draft) => crate::live_draft::compose_with(draft, &raw, finish),
-            None => finish(&raw),
-        }
+        compose_dictation(draft, variety, settings.chinese_script, &raw, finish)
     })
+}
+
+// @spec FR-004: The anchor is aligned in the final text's script — .specs/features/026-edit-live-transcript/spec.md#fr-004
+/// The final text `raw` (script already converted when `variety` is set) passed through `finish`,
+/// or composed with the edited `draft`. The anchor is the preview the user saw: raw from a live
+/// engine or from a local preview still detecting its language, already converted otherwise. It
+/// is aligned as shown or converted like the final text, whichever matches better; the draft
+/// text stays verbatim.
+fn compose_dictation(
+    draft: Option<&crate::live_draft::LiveDraft>,
+    variety: Option<ChineseVariety>,
+    script: ChineseScript,
+    raw: &str,
+    finish: impl FnOnce(&str) -> String,
+) -> String {
+    match (draft, variety) {
+        (Some(draft), Some(variety)) => {
+            let converted = convert_chinese_script(&draft.anchor, variety, script);
+            crate::live_draft::compose_in_script(draft, &converted, raw, finish)
+        }
+        (Some(draft), None) => crate::live_draft::compose_with(draft, raw, finish),
+        (None, _) => finish(raw),
+    }
 }
 
 /// Last-resort language evidence: confidence-gated detection from the
@@ -3276,5 +3297,198 @@ mod tests {
             &languages(&["en"]),
         );
         assert_eq!(result, "use Acme today");
+    }
+
+    fn edited(anchor: &str, text: &str) -> LiveDraft {
+        LiveDraft {
+            anchor: anchor.into(),
+            text: text.into(),
+        }
+    }
+
+    fn chinese_settings(selected_language: &str, chinese_script: ChineseScript) -> AppSettings {
+        AppSettings {
+            selected_language: selected_language.into(),
+            chinese_script,
+            filler_word_removal_enabled: false,
+            ..Default::default()
+        }
+    }
+
+    /// The final text of a live engine dictation, composed as `finish_live_session` and
+    /// `finalize_stream` do it: the language evidence comes from the selected language.
+    fn live_engine_final(raw: &str, settings: &AppSettings, draft: Option<&LiveDraft>) -> String {
+        let language = live_engine_language(&settings.selected_language);
+        let evidence = resolve_output_language_evidence(settings, language.as_deref(), &[], false);
+        post_process_dictation_text(
+            raw.into(),
+            settings,
+            &replacement_rules(&[]),
+            false,
+            &evidence,
+            &[],
+            draft,
+        )
+    }
+
+    // @spec AC-005: The draft meets the final text in its script — .specs/features/026-edit-live-transcript/spec.md#ac-005
+    #[test]
+    fn edited_traditional_live_preview_is_not_duplicated_by_the_simplified_final() {
+        // ChatGPT previews 國際 unconverted; the user edits it; the final converts to 国际.
+        let draft = edited("國際", "國際會議");
+        for selected in ["zh-Hans", "zh", "auto"] {
+            let settings = chinese_settings(selected, ChineseScript::Simplified);
+            assert_eq!(
+                live_engine_final("國際", &settings, Some(&draft)),
+                "國際會議",
+                "selected language {selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn edited_live_preview_gets_only_new_speech_in_the_target_script() {
+        let settings = chinese_settings("zh-Hans", ChineseScript::Simplified);
+        let draft = edited("國際", "國際會議");
+        assert_eq!(
+            live_engine_final("國際開始了", &settings, Some(&draft)),
+            "國際會議开始了"
+        );
+        // A phrase inside the anchor is converted with the same table as the final text.
+        let draft = edited("我的軟體", "我的軟體工具");
+        assert_eq!(
+            live_engine_final("我的軟體很好用", &settings, Some(&draft)),
+            "我的軟體工具很好用"
+        );
+        // An untouched dictation keeps the plain conversion.
+        assert_eq!(live_engine_final("國際會議", &settings, None), "国际会议");
+    }
+
+    /// The final text of a local dictation whose preview went through `PreviewScript` (known
+    /// language when `evidence` is given at the start, detection otherwise).
+    fn local_final(
+        settings: &AppSettings,
+        preview_evidence: &OutputLanguageEvidence,
+        preview: &str,
+        edit: impl FnOnce(&str) -> String,
+        raw_final: &str,
+        final_evidence: &OutputLanguageEvidence,
+    ) -> String {
+        let mut script = PreviewScript::new(settings.chinese_script, preview_evidence);
+        let (committed, tentative) = script.convert(preview, "", &[]);
+        let anchor = crate::live_draft::snapshot_text(&committed, &tentative);
+        let draft = edited(&anchor, &edit(&anchor));
+        post_process_dictation_text(
+            raw_final.into(),
+            settings,
+            &replacement_rules(&[]),
+            false,
+            final_evidence,
+            &[],
+            Some(&draft),
+        )
+    }
+
+    fn append(suffix: &'static str) -> impl FnOnce(&str) -> String {
+        move |anchor| format!("{anchor}{suffix}")
+    }
+
+    #[test]
+    fn taipei_local_preview_aligns_whether_it_was_converted_or_not() {
+        let taipei = chinese_settings("zh-Hant", ChineseScript::Traditional);
+        let mandarin = OutputLanguageEvidence::UserSelected("zh".into());
+        // Known language: the preview was converted once, like the final text.
+        let text = local_final(
+            &taipei,
+            &mandarin,
+            "台北的会议",
+            append("室"),
+            "台北的会议很长",
+            &mandarin,
+        );
+        assert!(text.ends_with("室很長"), "{text}");
+        assert_eq!(text.matches('議').count(), 1, "{text}");
+
+        // Auto-detect: too short to detect, the preview stayed raw; the final detects Chinese.
+        let detected = OutputLanguageEvidence::ModelDetected("zh".into());
+        let unknown = OutputLanguageEvidence::Unknown;
+        let text = local_final(&taipei, &unknown, "国际", append("会议"), "国际", &detected);
+        assert_eq!(text, "国际会议");
+        let text = local_final(
+            &taipei,
+            &unknown,
+            "国际",
+            append("会议"),
+            "国际开始",
+            &detected,
+        );
+        assert_eq!(text, "国际会议開始");
+    }
+
+    #[test]
+    fn converted_local_preview_is_not_converted_a_second_time() {
+        let mandarin = OutputLanguageEvidence::UserSelected("zh".into());
+        // Taiwan Traditional converts 万里 to 萬里, then 萬里 to 萬裡, and 一出来 to 一出來, then
+        // 一出來 to 一齣來: the displayed anchor already matches the final text.
+        let taipei = chinese_settings("zh-Hant", ChineseScript::Traditional);
+        let text = local_final(&taipei, &mandarin, "万里", append("路"), "万里", &mandarin);
+        assert_eq!(text, "萬里路");
+        let text = local_final(
+            &taipei,
+            &mandarin,
+            "一出来",
+            append("了"),
+            "一出来",
+            &mandarin,
+        );
+        assert_eq!(text, "一出來了");
+        // Simplified converts 乾清宮 to 乾清宫, then 乾清宫 to 干清宫.
+        let simplified = chinese_settings("zh-Hans", ChineseScript::Simplified);
+        let text = local_final(
+            &simplified,
+            &mandarin,
+            "乾清宮",
+            append("門"),
+            "乾清宮",
+            &mandarin,
+        );
+        assert_eq!(text, "乾清宫門");
+    }
+
+    #[test]
+    fn revised_final_aligns_with_the_displayed_anchor_when_it_is_closer() {
+        // The model revised 黃河 into 長河: the displayed 黃河萬里 costs one replaced token, its
+        // second conversion 黃河萬裡 two, which would bring 里 back as new speech.
+        let taipei = chinese_settings("zh-Hant", ChineseScript::Traditional);
+        let mandarin = OutputLanguageEvidence::UserSelected("zh".into());
+        let draft = edited("黃河萬里", "黃河萬里");
+        let text = post_process_dictation_text(
+            "长河万里".into(),
+            &taipei,
+            &replacement_rules(&[]),
+            false,
+            &mandarin,
+            &[],
+            Some(&draft),
+        );
+        assert_eq!(text, "黃河萬里");
+    }
+
+    #[test]
+    fn non_chinese_or_unconverted_drafts_keep_their_alignment() {
+        // Japanese kanji are never converted, in the anchor or the final text.
+        let japanese = chinese_settings("ja", ChineseScript::Simplified);
+        let draft = edited("國際", "國際会議");
+        assert_eq!(
+            live_engine_final("國際", &japanese, Some(&draft)),
+            "國際会議"
+        );
+        // Without a script conversion the raw anchor aligns with the raw final text.
+        let as_transcribed = chinese_settings("zh", ChineseScript::AsTranscribed);
+        let draft = edited("國際", "國際會議");
+        assert_eq!(
+            live_engine_final("國際軟體", &as_transcribed, Some(&draft)),
+            "國際會議軟體"
+        );
     }
 }
