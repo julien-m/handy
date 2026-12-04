@@ -286,6 +286,29 @@ fn filler_removal_cleans_the_new_words_and_keeps_the_draft_verbatim() {
     assert_eq!(native_edited("hello um", &deleted, &settings, &[]), "Hi");
 }
 
+// @spec AC-008: Draft delivered without audio — .specs/features/026-edit-live-transcript/spec.md#ac-008
+#[test]
+fn a_draft_typed_without_audio_reaches_history_and_paste_verbatim() -> Result<(), &'static str> {
+    // After a reset, VAD kept no sample and the user only typed: the stop's native text is the
+    // draft, which the output stages carry unchanged.
+    let typed = draft("", "open cloud code, um, now");
+    let text = crate::actions::draft_without_audio(Some(&typed)).ok_or("typed text is kept")?;
+    let ports = Recorded::default();
+    assert_eq!(run(&ports, text), Delivery::Inserted);
+    let expected = "open cloud code, um, now".to_owned();
+    assert_eq!(*ports.history.borrow(), [(expected.clone(), None)]);
+    assert_eq!(*ports.inserted.borrow(), [(expected, 1)]);
+    assert!(!ports.abandoned.get());
+    Ok(())
+}
+
+#[test]
+fn an_empty_or_untouched_recording_without_audio_is_still_abandoned() {
+    assert_eq!(crate::actions::draft_without_audio(None), None);
+    let emptied = draft("send the report", " \n");
+    assert_eq!(crate::actions::draft_without_audio(Some(&emptied)), None);
+}
+
 #[test]
 fn without_new_words_the_draft_is_delivered_unchanged() {
     let edited = draft("open cloud code", "open cloud code!");

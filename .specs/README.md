@@ -85,6 +85,7 @@
 
 | Date | Type | Description |
 |---|---|---|
+| 2026-12-04 | Bugfix | Text typed after a reset is delivered even when VAD kept no audio (0.11.1). Read [026](features/026-edit-live-transcript/implementation.md). |
 | 2026-12-04 | Feature | Edit the live transcript before insertion; new speech appends at the end. Read [026](features/026-edit-live-transcript/implementation.md). |
 | 2026-12-03 | Feature | Reset the live transcript and its audio while recording; read [025](features/025-reset-live-dictation/implementation.md). |
 | 2026-11-23 | Feature | Transcription engine setting (local / ChatGPT live with local fallback); read [024](features/024-transcription-engine/implementation.md). |

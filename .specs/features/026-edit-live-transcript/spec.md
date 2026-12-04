@@ -48,6 +48,13 @@ Feature: Edit the live transcript
     When the user resets the dictation and dictates a new phrase
     Then the field shows only the new phrase and the stop inserts only it
 
+  Scenario: Typed text is delivered when no audio was kept
+    Given the user reset the dictation with VAD on
+    And the user typed "send the report to Marc" without speaking
+    When the user stops the dictation
+    Then "send the report to Marc" goes through the usual output without audio
+    And history keeps it as a text-only entry and it is inserted in the destination
+
   Scenario: Cancel inserts nothing
     Given the user edited the field
     When the user cancels the dictation
@@ -63,7 +70,11 @@ flowchart TD
   F --> D
   G["Reset (revision at the click)"] --> H[Coordinator: audio cut accepted, draft cleared and fenced] --> C
   I[Stop] --> J[Keyboard given back, draft sealed]
-  J --> K{Final text F}
+  J --> O{Audio samples kept?}
+  O -- "No, draft holds text" --> P[Decoder cancelled, draft delivered text-only]
+  P --> N
+  O -- "No, no draft or blank draft" --> Q[Abandoned as before]
+  O -- Yes --> K{Final text F}
   K -- engine or local fallback --> L["text ⊕ process(tail(anchor, F raw))"]
   K -- failure --> M["text ⊕ process(tail(anchor, last preview))"]
   L --> N[Usual output: AI, history, paste]
@@ -79,19 +90,21 @@ flowchart TD
 - **AC-005:** At stop, an edited dictation delivers `text ⊕ process(tail(anchor, F_raw))` through the existing output. `F_raw` is the final text before replacements, correction and filters; `text` is never rewritten. This applies to ChatGPT's final text and to the local fallback. If no transcription succeeds, it delivers the draft with the processed tail of the last preview instead of failing. AI post-processing, history and recovery receive this composition.
 - **AC-006:** Reset discards the draft within the coordinator's serialized reset effect, before any later stop, fencing every revision up to the overlay's revision at the click. Draft updates are fenced by capture generation and a revision that only increases. An update from before a reset, from another dictation or from after the stop is ignored. Previews of the discarded speech are not shown before the reset's clearing snapshot.
 - **AC-007:** Unedited dictations, models without a live preview, and the compact overlay behave as before. Logs never contain the draft: an edited dictation logs only its timing and length.
+- <a id="ac-008"></a>**AC-008:** When the stop keeps no audio sample (VAD after a reset, the user typed without speaking) and the sealed draft holds non-blank text, the decoder is cancelled and the draft goes through the same output as an edited dictation: AI post-processing, a text-only history entry without WAV, paragraphs, destination and recovery. A cancellation still takes precedence. A recording without audio and without a draft, or with a blank draft, is abandoned as before. Only the draft's length is logged.
 
 ## Functional requirements
 
 - <a id="fr-001"></a>**FR-001:** Shared reconciliation model, identical in TypeScript and Rust and checked against the same cases (AC-004, AC-005).
 - <a id="fr-002"></a>**FR-002:** Live transcript field with preserved caret, selection, scroll and composition (AC-001, AC-003).
 - <a id="fr-003"></a>**FR-003:** Fenced draft store fed by the overlay, cleared by the coordinator's serialized reset effect, sealed at the stop (AC-006).
-- <a id="fr-004"></a>**FR-004:** The final-text stages compose the delivered text from the sealed draft and the unprocessed final text (or the last preview), processing only the tail (AC-005, AC-007).
+- <a id="fr-004"></a>**FR-004:** The final-text stages compose the delivered text from the sealed draft and the unprocessed final text (or the last preview), processing only the tail (AC-005, AC-007). A stop without audio delivers a non-blank draft text-only through the same output (AC-008).
 - <a id="fr-005"></a>**FR-005:** macOS overlay keyboard taken on user request for the current capture generation, rechecked on the main thread, and given back before any insertion (AC-002).
 
 ## Edge cases
 
 - The user types before any speech: the anchor is empty, so every later word is appended.
 - The user empties the field and stops: nothing is inserted.
+- The user resets, then only types while VAD keeps no audio: the typed text is still delivered, with a text-only history entry (AC-008).
 - A keystroke that reaches Handy after the stop shortcut is not included. Updates are accepted until the stop invalidates the capture.
 - Word replacement rules, correction and filler removal are not applied to the user's text. A rule phrase spanning the join is not replaced.
 - A reset that the coordinator refuses (the dictation is already stopping) leaves the overlay's preview suppression in place until finalizing starts.
@@ -113,3 +126,4 @@ The field reuses the existing Live panel geometry and type. No mockup change is 
 | UI field | Medium: caret jumps, lost IME text | Playwright: typing while updates arrive, selection replaced, reset | Automated (simulated IPC) |
 | Native keyboard | High: overlay steals the keyboard or the paste | macOS: start without focus, click to type, stop and cancel return the keyboard, paste reaches the target | Native macOS check by Codex |
 | Output | High: edits lost | Composition at stop feeds `deliver` | Rust tests and native dictation |
+| Output without audio | High: typed text lost after a reset with VAD | `draft_without_audio` decision and `deliver` with the recorded ports: history and paste keep the draft, empty or untouched recordings abandoned; AI and cancellation reuse the covered `deliver` path | Rust tests; stop branch by native check (Codex) |

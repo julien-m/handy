@@ -112,6 +112,17 @@ fn accepts_empty_final(live_engine: bool, draft: Option<&LiveDraft>) -> bool {
     live_engine || draft.is_some()
 }
 
+// @spec AC-008: Draft delivered without audio — .specs/features/026-edit-live-transcript/spec.md#ac-008
+/// The native text of a dictation that kept no audio sample (VAD dropped everything after a
+/// reset, the user only typed): its sealed draft when it holds text, delivered text-only through
+/// the usual output. `None` (no draft, or a blank one) keeps the abandonment of an empty
+/// recording (026).
+pub(crate) fn draft_without_audio(draft: Option<&LiveDraft>) -> Option<String> {
+    draft
+        .filter(|draft| !draft.text.trim().is_empty())
+        .map(|draft| draft.text.clone())
+}
+
 /// Real output ports of one dictation (see `dictation_output`): the AI step with the prompt
 /// frozen at the stop (005) and its overlay, the history manager and the destination insertion
 /// (006).
@@ -178,6 +189,21 @@ impl OutputPorts for AppOutputPorts {
         });
         let insertion = (self.destination_ticket, text, history);
         insert_final_text(&self.app, insertion, case_decided, cancelled).await;
+    }
+}
+
+impl AppOutputPorts {
+    /// Run the output stages of `native`; insertion and an empty text end the indicator
+    /// themselves, a cancellation ends it here.
+    async fn deliver_native(&self, native: String) {
+        match deliver(self, native).await {
+            Delivery::Inserted | Delivery::NothingToInsert => {}
+            Delivery::Cancelled => {
+                debug!("Transcription operation cancelled during output handling");
+                utils::hide_recording_overlay(&self.app);
+                set_tray_state(&self.app, TrayIconState::Idle);
+            }
+        }
     }
 }
 
@@ -479,14 +505,38 @@ impl ShortcutAction for TranscribeAction {
                     return;
                 }
 
+                // The output of this dictation; `file_name` is its verified WAV, or `None`
+                // for a text-only history row.
+                let output_ports = |file_name: Option<String>| AppOutputPorts {
+                    app: ah.clone(),
+                    recording: Arc::clone(&rm),
+                    transcription: Arc::clone(&tm),
+                    history: Arc::clone(&hm),
+                    cancel_generation,
+                    frozen,
+                    use_streaming_overlay,
+                    file_name,
+                    destination_ticket,
+                };
+
                 if samples.is_empty() {
-                    debug!("Recording produced no audio samples; skipping persistence");
-                    crate::destination::delivery::abandon(&ah);
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
                     tm.cancel_stream();
-                    utils::hide_recording_overlay(&ah);
-                    set_tray_state(&ah, TrayIconState::Idle);
+                    // @spec AC-008: Draft delivered without audio — .specs/features/026-edit-live-transcript/spec.md#ac-008
+                    if let Some(text) = draft_without_audio(draft.as_ref()) {
+                        // The edited transcript is the user's own text: metadata only.
+                        debug!(
+                            "Recording produced no audio samples; delivering the edited live transcript ({} characters) without audio",
+                            text.chars().count()
+                        );
+                        output_ports(None).deliver_native(text).await;
+                    } else {
+                        debug!("Recording produced no audio samples; skipping persistence");
+                        crate::destination::delivery::abandon(&ah);
+                        utils::hide_recording_overlay(&ah);
+                        set_tray_state(&ah, TrayIconState::Idle);
+                    }
                 } else {
                     // Save WAV concurrently with transcription
                     let sample_count = samples.len();
@@ -578,28 +628,9 @@ impl ShortcutAction for TranscribeAction {
                                     utils::redact_text(&transcription)
                                 );
                             }
-                            let ports = AppOutputPorts {
-                                app: ah.clone(),
-                                recording: Arc::clone(&rm),
-                                transcription: Arc::clone(&tm),
-                                history: Arc::clone(&hm),
-                                cancel_generation,
-                                frozen,
-                                use_streaming_overlay,
-                                file_name: wav_saved.then_some(file_name),
-                                destination_ticket,
-                            };
-                            match deliver(&ports, transcription).await {
-                                // Insertion and an empty text end the indicator themselves.
-                                Delivery::Inserted | Delivery::NothingToInsert => {}
-                                Delivery::Cancelled => {
-                                    debug!(
-                                        "Transcription operation cancelled during output handling"
-                                    );
-                                    utils::hide_recording_overlay(&ah);
-                                    set_tray_state(&ah, TrayIconState::Idle);
-                                }
-                            }
+                            output_ports(wav_saved.then_some(file_name))
+                                .deliver_native(transcription)
+                                .await;
                         }
                         Err(err) => {
                             if rm.was_cancelled_since(cancel_generation) {

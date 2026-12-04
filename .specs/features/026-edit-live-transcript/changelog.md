@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-04 — Bugfix: typed draft kept when the stop has no audio (PR #18 review)
+
+- **Type:** Bugfix
+- **Spec modified:** Yes. AC-008, a Gherkin scenario, the stop branch of the flowchart, FR-004, an edge case and a QE row are added.
+- **Code modified:** `src-tauri/src/{actions.rs,dictation_output_tests.rs}`, version sources (0.11.1)
+- **AC impacted:** AC-005, AC-007, AC-008
+- **Author:** Claude Code (implementation), Codex (verification)
+
+With VAD, a reset followed by typing without speaking left no audio sample, so the stop abandoned the dictation and lost the typed text. The stop now cancels the decoder and delivers a non-blank sealed draft through the usual output, with a text-only history entry. Both output paths share one delivery helper. A cancellation still wins, and an empty or untouched recording is still abandoned.
+
 ## 2026-12-04 — Fix: independent review findings
 
 - **Type:** Fix
